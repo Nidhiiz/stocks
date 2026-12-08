@@ -1,0 +1,31 @@
+fastapi
+uvicorn[standard]
+sqlalchemy
+pymysql
+python-dotenv
+streamlit
+pandas
+openpyxl
+requests
+cryptography
+plotly
+xlrd
+py5paisa
+pyotp
+pydantic[email]
+yfinance
+passlib[bcrypt]
+python-jose[cryptography]   # already includes jose + cryptography
+python-multipart
+bcrypt==4.0.1                # keep only one version
+yagmail
+websocket-client
+scipy
+httpx
+python-dateutil
+pandas-ta-classic
+lxml>=6.1.2
+beautifulsoup4
+pytz
+mysql-connector-python
+numpy
