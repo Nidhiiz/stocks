@@ -357,3 +357,259 @@ CREATE TABLE master_reference_signals (
 | `seasonal_stats` | 2 | Historical monthly return ranks |
 | `stddev_bands` | 2, 8 | ±1σ/±2σ price bands per symbol |
 | `master_reference_signals` | 3 | Master's positions visible to children |
+
+
+
+================================================================================
+PART 2: PURPOSE & LOGIC OF 3-WAY P&L RECONCILIATION & RECOMMENDATIONS ENGINE
+================================================================================
+
+--------------------------------------------------------------------------------
+1. PURPOSE & LOGIC OF 3-WAY P&L RECONCILIATION
+--------------------------------------------------------------------------------
+
+A. PURPOSE
+----------
+Tradebooks downloaded from brokers (5paisa, IIFL, Zerodha) frequently miss
+non-tradebook events or have naming/date mismatches across years:
+  - Opening holdings bought before the uploaded tradebook window (e.g. pre-2021)
+  - IPO allotments, Mergers, Demergers, Bonus, Splits, Buybacks, Rights (-RE)
+  - Physical settlement of F&O contracts into equity delivery
+  - Scrip name changes or broker vs NSE ticker mismatches (e.g. "INFOSYS LIMITED" vs "INFY")
+  - Brokerage, STT, stamp duty, GST, SEBI & exchange turnover charges (which live
+    in the Ledger, not raw trade fills)
+  - Unwanted synthetic placeholder trades created accidentally during reconciliation
+
+3-Way P&L Reconciliation verifies and aligns three independent sources for an
+exact audit period (`from_date` to `to_date`):
+  1. Official Broker P&L Statement  (Equity STCG/LTCG/Intraday + F&O realized P&L)
+  2. Project FIFO Engine            (`pnl` + `intraday` + `fno_pnl` tables)
+  3. Financial Ledger               (`ledger_service.get_ledger_reconciliation`)
+
+Mathematical check:
+  Project Gross FIFO P&L - Broker Gross P&L = Stock/Contract Variance
+  Broker Gross P&L - Ledger Charges & Taxes = True Net Cash Gain
+
+Why it matters:
+  - Guarantees tax-ready, CA-auditable numbers (matches broker P&L to the rupee).
+  - Separates real trading discrepancies from statutory/brokerage charges.
+  - Feeds accurate historical cost basis forward so later FYs calculate FIFO P&L
+    correctly.
+
+
+B. LOGIC & WORKING FLOW
+-----------------------
+Key files:
+  - Parser:  backend/parsers/fivepaisa_pl_report.py (handles 5paisa, IIFL, Zerodha)
+  - Engine:  backend/services/pl_reconciliation_service.py (`reconcile_broker_pl`,
+             `apply_pl_corrections`, `export_reconciliation_excel`)
+  - Router:  backend/routers/pl_reconciliation_router.py
+  - UI:      frontend/pl_reconciliation_ui.py (`render_3way_pl_reconciliation`)
+
+Step 1 — Statement Parsing & Date Detection
+  - Detects broker sheet structure (e.g. single sheet vs multi-section IIFL
+    STCG/LTCG/Intraday/F&O sheets vs split STCG/LTCG sheets vs rate-only columns).
+  - Extracts `from_date` and `to_date` from statement headers (`From ... To ...`,
+    `FY YYYY-YY`, DD/MM/YYYY vs YYYY-MM-DD) so Project FIFO and Ledger are sliced
+    to the exact same window.
+
+Step 2 — Equity & F&O Aggregation + Scrip Resolution
+  - Queries project `pnl` (delivery sells in `[from_date, to_date]`), `intraday`,
+    and `fno_pnl`.
+  - Unifies symbols across raw tradebook names, `user_stock_symbol_mapping`,
+    `symbol_normalisation`, `stock_master_mapping` (ISIN & canonical NSE symbol),
+    `nse_equity_master`, and manual overrides.
+  - Aggregated comparison distinguishes Holding Terms (`STCG`, `LTCG`, `Intraday`,
+    `Delivery`, `Combined`) so a stock with both Intraday and Delivery or STCG + LTCG
+    splits compares against the matching bucket cleanly.
+  - Compares F&O at contract level (`symbol`, `underlying`, `expiry`, `instrument_type`,
+    `strike`) using `_normalize_fno_contract_key`.
+
+Step 3 — Classification & Discrepancy Diagnosis
+  - `MATCHED` / `MATCHED_WITH_TAX`: Quantities and P&L match within tolerance
+    (or exact variance is explained by allocated ledger charges).
+  - `DISCREPANCY`: Stock/contract matched, but Qty, Buy Value (cost basis), or
+    Sell Value differs (e.g. missing opening cost, split/bonus date difference,
+    buyback/tender sell, shared intraday+delivery lot day).
+  - `MISSING_IN_TRADEBOOK`: Scrip is known in master/tradebook history, present
+    in Broker P&L, but no closed trade exists in Project FIFO for that period.
+  - `UNMAPPED_SCRIP`: Broker symbol/ISIN is unknown in master tables (user links it
+    in the `Scrip Mapping & Verification` tab).
+  - `EXTRA_IN_PROJECT`: Trade exists in Project FIFO for the period, not reported in
+    this broker statement (either traded in another broker, date boundary, or
+    synthetic reconciliation row — flagged `has_synthetic=True` when `transactions`
+    contain `Sell_Reconciliation` / `Manual_Reconciliation` / `PL_Reconciliation_AutoAlign`).
+
+Step 4 — 1-Click Auto-Align Corrections (`apply_pl_corrections`) & Rebuild
+  - `SYNC_BUY_PRICE`: Adjusts buy prices on period/prior BUY lots (preserving
+    prior-year `PL_Reconciliation_AutoAlign` lots and ignoring future post-period
+    buys, plus adjusting for active splits/overlapping intraday buys) so project
+    cost basis matches broker buy value.
+  - `CREATE_MISSING_TRADE`: Inserts missing `PL_Reconciliation_AutoAlign` BUY
+    and/or SELL transactions (including `₹0.00` loss write-offs when sell value is
+    0, or missing buybacks/off-market sales).
+  - `REMOVE_SYNTHETIC_EQ_TRADE`: Deletes accidental synthetic rows (`Sell_Reconciliation`,
+    `Manual_Reconciliation`, `PL_Reconciliation_AutoAlign`) for the symbol in that
+    period without touching any real broker tradebook rows.
+  - `MAP_ALIAS`: Saves permanent `symbol_normalisation` + `user_stock_symbol_mapping`
+    mappings.
+  - `CALIBRATE_FNO_TRADE` / `CREATE_MISSING_FNO_TRADE` / `ADD_FNO_TRADE` /
+    `REMOVE_SYNTHETIC_FNO_TRADE`: Aligns F&O contracts in `fno_transactions`.
+  - Automatically runs `recalculate_derived(user_id, db)` for equity updates or
+    `rebuild_fno_pnl_with_synthetic(user_id, db)` for F&O updates, and exports a
+    multi-sheet CA Excel Audit workbook via `export_reconciliation_excel`.
+
+
+--------------------------------------------------------------------------------
+2. PURPOSE & LOGIC-WISE WORKING OF RECOMMENDATIONS
+--------------------------------------------------------------------------------
+
+A. PURPOSE
+----------
+While Portfolio/Tax modules track historical performance, the **Recommendations &
+Strategies** system (`frontend/pages/Recommendations.py`) scans your real holdings,
+open F&O positions, wishlist, and NSE market/option-chain data to answer:
+  - What covered calls (`SELL CE`) can generate yield on held shares without
+    locking in deep losses?
+  - Which oversold F&O stocks offer high-premium cash-secured puts (`SELL PE`)?
+  - Which held/watched stocks have statistical muscle for a >= 5% move today?
+  - How can underwater losing positions be repaired or exited cleanly?
+  - Which setups meet risk rules automatically via background tracking & exit rules?
+
+
+B. ARCHITECTURE OVERVIEW
+------------------------
+  - Router:   backend/routers/recommendations_router.py (routes legacy endpoints
+              to `signal_generator.get_analyst_report`), plus strategy-specific
+              endpoints in tracking_router.py, screener/ce_pe/intraday routers.
+  - Brain:    backend/services/signal_generator_service.py (`SignalGeneratorService`)
+  - Strategies:
+      1. Daily 5% Interest   -> backend/services/intraday_5pct_service.py
+      2. Covered Call        -> backend/services/ce_pe_service.py
+      3. New Position PE     -> backend/services/ce_pe_service.py
+      4. Market Screener     -> backend/services/screener_service.py
+      5. IPO Radar           -> backend/services/ipo_service.py
+      6. Loss Recovery       -> backend/services/loss_recovery_service.py
+      7. Wishlist & 5-Pillar -> backend/services/wishlist_service.py
+      8. Automated Tracking  -> backend/services/auto_tracker_service.py
+  - UI & Visual Guides:      frontend/pages/Recommendations.py,
+                             frontend/recommendation_guides.py, and per-tab UIs.
+
+
+C. LOGIC-WISE WORKING OF EACH MODULE
+------------------------------------
+
+1) Daily 5% Interest Dashboard (`intraday_5pct_service.py`)
+   Goal: Find stocks statistically capable of a 5% move (`TARGET_PCT = 5.0`) and
+   pair directional conviction with an F&O option sell setup.
+   Logic pipeline:
+     - Phase 1 (Screening Pool): Collects user holdings + wishlist + open F&O
+       underlyings + custom tickers (`build_screening_pool`).
+     - Phase 2 (Sanity Gate): Compares live LTP vs 1M/7-day historical range.
+       Deviations > `200%` (`SANITY_DEVIATION_PCT`) are flagged & dropped so broken
+       ISIN/symbol mappings do not produce fake signals.
+     - Phase 3 (Volatility Filter): Computes 90-day daily std deviation; drops
+       sluggish stocks below `MIN_VOL_FOR_5PCT` (1.5% / UI threshold >= 2.5% without
+       recent >= 4.5% daily spikes).
+     - Phase 4 (Weighted Composite Score in [-1.0, +1.0]):
+         * Momentum: RSI(14) (< 30 oversold = bullish bounce; > 70 = bearish),
+           consecutive UP/DOWN day streak (`STREAK_TREND_DAYS = 3`), MACD signal.
+         * Range / Sigma Bands: 1M high/low proximity and +/-1σ / +/-2σ (`get_mmm_stats`).
+         * Seasonality: Historical monthly return rank (`get_seasonal_pattern`).
+         * Corporate events lookahead (`CORP_EVENT_LOOKAHEAD_DAYS = 7`).
+         * Confidence = `|Composite Score| * 100%`.
+     - Phase 5 (F&O Pairing): Bullish -> `SELL PE`, Bearish -> `SELL CE`, picking
+       OTM strikes offset by Risk Profile (`1σ` Conservative, `0.5σ` Moderate,
+       `0.25σ` Aggressive) via `get_smart_option_info`, filtered by min target profit.
+
+2) Covered Call Engine (`ce_pe_service.py` -> `stream_covered_calls` / `score_ce_pool`)
+   Goal: Earn regular monthly option premium on stocks you already own.
+   Logic pipeline:
+     - Holdings Scan: Checks equity holdings + long futures where held quantity
+       >= 1 NSE F&O lot (`scrip_master_cache`). Also checks master/child account
+       positions (`get_master_reference_positions`) to avoid conflicting child calls.
+     - Loss Protection Gate: Excludes any stock down worse than `-5%` unrealized loss
+       (writing a call below cost risks locking permanent loss on assignment; those
+       positions are routed to Loss Recovery instead).
+     - Multi-Factor Scoring (0–100 points, threshold >= 65 for prime `SELL_CE`):
+         * Implied Volatility (IV): 40% weight (IV >= 45% = max points, < 20% = 0).
+         * Holding Profit %:        25% weight (>= +5% profit = max points).
+         * Near-High Proximity:     20% weight (within 5% of 52W/6M/3M/1M high).
+         * Seasonality Rank:        15% weight ("Best" = 100, "Neutral" = 50, "Worst" = 0).
+     - Strike Selection: Picks OTM `SELL CE` strike at selected sigma offset,
+       checking liquidity/lot size/expiry (>= 7 DTE prioritised) and min target profit.
+
+3) New Position PE Engine (`ce_pe_service.py` -> `stream_new_pe_positions` / `score_pe_pool`)
+   Goal: Enter fresh quality stocks at a discount or earn high put premium on dips.
+   Logic pipeline:
+     - Universe Scan: All active liquid NSE F&O stocks.
+     - Top Avoidance Gate: Strictly excludes stocks within 5% of their 52-Week High.
+     - Scoring (0–100 points):
+         * RSI (14d):             45% weight (oversold RSI < 30 awards max points).
+         * Implied Volatility:    45% weight (IV >= 45% awards max points).
+         * Seasonality Rank:      10% weight ("Best" month bonus).
+     - Strike Selection: Pairs qualifying stocks with an OTM `SELL PE` strike via
+       selected sigma offset and minimum credit target.
+
+4) Equity Market Screener (`screener_service.py` -> `stream_screened_stocks`)
+   Goal: Spot cash-equity Buy / Sell setups across holdings, wishlist & history.
+   Logic pipeline:
+     - Computes RSI(14), MACD & signal crossover, 52W range position (0% = low,
+       100% = high), and 90-day Pivot Support (S1) / Resistance (R1).
+     - Generates weighted score from `-100` to `+100`:
+         * `> +75`: `STRONG BUY` | `> +50`: `BUY`
+         * `-50 to +50`: `NEUTRAL`
+         * `< -50`: `SELL` | `< -75`: `STRONG SELL`
+     - Outputs Entry Price, Target (R1), and Stop-Loss (S1).
+
+5) Loss Recovery Engine (`loss_recovery_service.py` -> `stream_loss_recovery`)
+   Goal: Repair underwater Equity/F&O holdings or stop dead capital bleed.
+   Logic pipeline:
+     - Filter: Isolates open positions with unrealized loss above user threshold
+       (default > Rs 5,000).
+     - Severity Audit: Splits Moderate Loss (< 25%) vs Critical Loss (> 25%).
+     - F&O & IV Gate: Checks F&O eligibility (`scrip_master_cache`) and IV (>= 40%).
+     - Strategy Assignment:
+         * `SELL_PE` (Cost-Basis Reduction): F&O enabled + IV >= 40% + near support;
+           collects put premium to lower effective breakeven cost.
+         * `SELL_CE` (Covered Call Repair): Holding >= 1 lot + price near resistance;
+           harvests call theta against the underwater holding.
+         * `SQUARE_OFF` (Exit): Severe loss (> 25%) on non-F&O or broken/illiquid
+           stocks where option repair cannot meaningfully offset bleed.
+
+6) Wishlist & 5-Pillar Analyzer (`wishlist_service.py`)
+   Goal: Track holdings (`is_auto_added = 1`) + custom tickers (`is_auto_added = 0`)
+   and map signals directly to the user's personal cost basis.
+   Logic pipeline:
+     - Scores each stock out of 100 across 5 default pillars:
+         Momentum (30%, RSI/MACD), Trend (20%, UP/DOWN streak), Valuation (20%,
+         deviation vs 90-day mean), Seasonality (15%), Risk Buffer (15%, gap above
+         stop-loss).
+     - Confidence bands: High >= 60%, Fair 40%–59%, Low < 40%.
+     - Decision Matrix vs personal Avg Cost:
+         `BOOK PROFIT` (above profit target, e.g. >= 10%), `SELL PE` (dip/loss with
+         F&O), `BUY MORE` (< -1.5σ dip), `HOLD`, or `WAIT / BUY TRIGGER`.
+
+7) IPO Radar (`ipo_service.py` & `ipo_ui.py`)
+   Goal: Tracks live & upcoming Mainboard and SME IPOs, price bands, deadlines, and
+   category-wise subscription demand (QIB / NII / RII / High Demand >= 3x), while
+   also serving `SEED_IPOS` + NSE IPO records to Holdings Reconciliation for
+   automatic IPO allotment detection.
+
+8) Unified Signal Generator & Automated Tracking (`signal_generator_service.py` &
+   `auto_tracker_service.py`)
+   Goal: Paper-trade, backtest, and monitor recommendations automatically without
+   manual intervention.
+   Logic pipeline:
+     - `get_analyst_report(user_id)` produces the unified multi-field JSON report.
+     - Hourly Scheduled Scan (`run_scheduled_recommendation_scan`, 9 AM–3 PM IST on
+       trading days) and page-load sync (`auto_sync_recommendations`) log qualifying
+       recommendations while deduplicating any `(symbol, instrument, strike, expiry)`
+       already `OPEN`.
+     - Live Exit Rules Monitor (`run_exit_rules_monitor`, defaults in
+       `DEFAULT_SETTINGS`): closes open tracked trades on F&O Target Profit
+       (`+Rs 10,000`), F&O Stop Loss (`-Rs 5,000`), Expiry at 3:30 PM (OTM -> 0,
+       ITM -> intrinsic), Equity Target ROI (`+10%`), or Equity Stop Loss ROI (`-5%`).
+     - 24x7 DB-Only Exit Sweep (`run_db_only_exit_sweep`, every 5 minutes + startup):
+       expires past-dated F&O entries, closes stored threshold hits, and closes
+       tracked setups whose confidence falls below `min_confidence_cutoff` (`45.0`).
