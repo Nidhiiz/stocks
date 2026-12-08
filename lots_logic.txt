@@ -1,0 +1,61 @@
+                            # Lots view!
+                            if ca_mode:
+                                lots = _lazy(f"ca_lots_{_uid}", get_ca_aware_lots, _uid) or []
+                            else:
+                                lots = _lazy(f"lots_{_uid}", get_holding_lots, _uid) or []
+                                
+                            # Create a lookup for grid_data to get standard_name and user_custom_name
+                            grid_lookup = {}
+                            for g in grid_data:
+                                std = g.get("standard_name", "")
+                                for sc in broker_sym_cols:
+                                    if g.get(sc):
+                                        grid_lookup[g[sc].upper()] = g
+                                if std:
+                                    grid_lookup[std.upper()] = g
+                            
+                            qty_col_name = "CA Adjusted Qty" if ca_mode else "Transaction Qty"
+                            for lot in lots:
+                                sym = str(lot.get("symbol", "")).upper()
+                                isin = str(lot.get("isin", "")).upper()
+                                g = grid_lookup.get(sym) or grid_lookup.get(isin) or {}
+                                std = g.get("standard_name") or lot.get("symbol")
+                                
+                                q_val = float(lot.get("remaining_qty", 0))
+                                if q_val <= 0: continue
+                                
+                                # Determine purchase date from lot
+                                p_date = lot.get("trade_date") or lot.get("buy_date") or lot.get("ex_date") or "—"
+                                if p_date != "—":
+                                    p_date = str(p_date).split("T")[0]
+                                    
+                                avg_p = float(lot.get("buy_price") or lot.get("price") or 0)
+                                inv_val = avg_p * q_val
+                                
+                                row_out = {
+                                    "Company":     std,
+                                    "Custom Name": g.get("user_custom_name") or "—",
+                                    qty_col_name:  int(q_val),
+                                    "Avg Price (₹)": avg_p,
+                                    "Invested (₹)":  inv_val,
+                                    "Purchase Date": p_date,
+                                    "F&O":         "✅" if g.get("fno_available") else "—",
+                                    "Lot Size":    int(g.get("lot_size") or 0) or None,
+                                    "Pending Qty": int(float(g.get("pending_qty") or 0)) if g else None,
+                                    "Resolved":    g.get("resolved", "—") if g else "—",
+                                }
+                                
+                                if ca_mode:
+                                    row_out["CA Notes"] = lot.get("ca_summary") or lot.get("action") or "—"
+                                
+                                _pd = _prices_data.get(std) or _prices_data.get(sym) or {}
+                                cmp_val = float(_pd.get("price", 0) or 0)
+                                pct_change = float(_pd.get("pct_change", 0) or 0)
+                                unreal = round((cmp_val - avg_p) * q_val, 4) if cmp_val > 0 else 0.0
+                                
+                                row_out["CMP"] = cmp_val
+                                row_out["% Change"] = pct_change
+                                row_out["Unrealized P&L (₹)"] = unreal
+                                
+                                display_rows.append(row_out)
+
