@@ -109,6 +109,35 @@ def _load_workbook_sheets(file_bytes: bytes) -> dict[str, pd.DataFrame]:
     return sheets
 
 
+def _sheet_matches_patterns(name_lower: str, patterns: list[str]) -> bool:
+    """Match sheet names while requiring token boundaries for short abbreviations like 'eq' and 'fo'."""
+    for p in patterns:
+        if len(p) <= 3 and p.replace("&", "").isalnum():
+            if re.search(rf"(?:^|[^a-z0-9]){re.escape(p)}(?:[^a-z0-9]|$)", name_lower):
+                return True
+        elif p in name_lower:
+            return True
+    return False
+
+
+def _has_upcoming_section(df_raw: pd.DataFrame, cur_pos: int, is_fno: bool = False) -> bool:
+    """Return True if another P&L section banner or table header appears below cur_pos."""
+    remaining = df_raw.iloc[cur_pos + 1 :]
+    for _, r in remaining.iterrows():
+        rs = " ".join(str(v).strip().lower() for v in r if str(v).strip().lower() not in ("", "nan", "none", "null"))
+        if not rs:
+            continue
+        if is_fno:
+            if any(k in rs for k in ("contract", "scrip name", "symbol")) and any(k in rs for k in ("qty", "quantity", "buy", "sell")):
+                return True
+        else:
+            if _detect_section_term_hint(rs) and not any(k in rs for k in ("total", "sub total", "subtotal")):
+                return True
+            if any(k in rs for k in ("scrip name", "company name", "security name", "stock name")) and any(k in rs for k in ("qty", "quantity", "buy", "sell", "isin")):
+                return True
+    return False
+
+
 def _find_matching_sheets(sheets: dict[str, pd.DataFrame], mode: str) -> list[tuple[str, pd.DataFrame, str]]:
     """
     Finds matching sheet(s) for Equity ('EQ') or F&O ('FNO').
@@ -139,7 +168,7 @@ def _find_matching_sheets(sheets: dict[str, pd.DataFrame], mode: str) -> list[tu
         if not has_combined_eq:
             for name, df in sheets.items():
                 nl = name.strip().lower()
-                if any(p in nl for p in fno_patterns) or "summary" in nl:
+                if _sheet_matches_patterns(nl, fno_patterns) or "summary" in nl:
                     continue
                 if "stcg" in nl or "short term" in nl:
                     split_hits.append((name, df, "STCG"))
@@ -155,9 +184,9 @@ def _find_matching_sheets(sheets: dict[str, pd.DataFrame], mode: str) -> list[tu
     summary_hits = []
     for name, df in sheets.items():
         name_lower = name.strip().lower()
-        if mode == "EQ" and any(p in name_lower for p in fno_patterns) and not any(p in name_lower for p in ("equity", "eq", "cash")):
+        if mode == "EQ" and _sheet_matches_patterns(name_lower, fno_patterns) and not _sheet_matches_patterns(name_lower, ["equity", "eq", "cash"]):
             continue
-        if any(p in name_lower for p in patterns):
+        if _sheet_matches_patterns(name_lower, patterns):
             if "summary" in name_lower:
                 summary_hits.append((name, df, "Combined"))
             else:
@@ -188,7 +217,7 @@ def _find_matching_sheets(sheets: dict[str, pd.DataFrame], mode: str) -> list[tu
     if len(sheets) == 1:
         k = list(sheets.keys())[0]
         name_lower = k.strip().lower()
-        if any(p in name_lower for p in other_patterns):
+        if _sheet_matches_patterns(name_lower, other_patterns):
             return []
         return [(k, sheets[k], "Combined")]
 
@@ -205,10 +234,10 @@ def _find_sheet(sheets: dict[str, pd.DataFrame], mode: str) -> tuple[str, pd.Dat
 
 _PNL_HEADER_KEYWORDS = (
     "realized p", "realised p", "net p", "total p", "p&l", "p & l", "pnl",
-    "total pl", "taxable pl", "profit/loss", "profit / loss", "profit & loss",
+    "total pl", "taxable pl", "taxable profit", "profit/loss", "profit / loss", "profit & loss",
     "profit and loss", "gain/loss", "gain / loss", "booked p", "booked pl",
     "capital gain", "net gain", "realized gain", "realised gain", "net profit",
-    "total profit",
+    "total profit", "profit",
 )
 
 
@@ -329,7 +358,8 @@ def parse_equity(df_raw: pd.DataFrame, default_term: str = "Combined") -> tuple[
     totals = {"qty": 0.0, "buy_value": 0.0, "sell_value": 0.0, "short_term": 0.0, "long_term": 0.0, "intraday": 0.0, "total": 0.0}
     grand_total_seen = False
 
-    for _, row in df_raw.iloc[start_row:].iterrows():
+    for rel_idx, (_, row) in enumerate(df_raw.iloc[start_row:].iterrows()):
+        cur_pos = start_row + rel_idx
         vals_lower = [str(v).strip().lower() for v in row]
         row_str = " ".join(v for v in vals_lower if v not in ("", "nan", "none", "null"))
         if not row_str:
@@ -374,13 +404,16 @@ def parse_equity(df_raw: pd.DataFrame, default_term: str = "Combined") -> tuple[
             break
 
         if name_lower.startswith("grand total") or name_lower in ("total", "total:") or any(name_lower.startswith(x) for x in ("sub total", "subtotal", "short term total", "long term total", "intraday total", "total equity", "total ")):
-            if len(rows) > 0 and name_lower.startswith("grand total"):
-                totals["qty"] = _sf(row.iloc[qty_col]) if len(row) > qty_col else totals["qty"]
-                totals["buy_value"] = _sf(row.iloc[buy_col]) if len(row) > buy_col else totals["buy_value"]
-                totals["sell_value"] = _sf(row.iloc[sell_col]) if len(row) > sell_col else totals["sell_value"]
-                if tot_col is not None and len(row) > tot_col:
-                    totals["total"] = _sf(row.iloc[tot_col])
-                grand_total_seen = True
+            is_sub = any(name_lower.startswith(x) for x in ("sub total", "subtotal", "short term total", "long term total", "intraday total"))
+            should_break = name_lower.startswith("grand total") or (not is_sub and not _has_upcoming_section(df_raw, cur_pos, is_fno=False))
+            if should_break:
+                if len(rows) > 0:
+                    totals["qty"] = _sf(row.iloc[qty_col]) if len(row) > qty_col else totals["qty"]
+                    totals["buy_value"] = _sf(row.iloc[buy_col]) if len(row) > buy_col else totals["buy_value"]
+                    totals["sell_value"] = _sf(row.iloc[sell_col]) if len(row) > sell_col else totals["sell_value"]
+                    if tot_col is not None and len(row) > tot_col:
+                        totals["total"] = _sf(row.iloc[tot_col])
+                    grand_total_seen = True
                 break
             continue
 
@@ -646,7 +679,8 @@ def parse_fno(df_raw: pd.DataFrame, is_shared_sheet: bool = False) -> tuple[list
     totals = {"qty": 0.0, "buy_value": 0.0, "sell_value": 0.0, "brought_fwd": 0.0, "intraday": 0.0, "total": 0.0}
     grand_total_seen = False
 
-    for _, row in df_raw.iloc[start_row:].iterrows():
+    for rel_idx, (_, row) in enumerate(df_raw.iloc[start_row:].iterrows()):
+        cur_pos = start_row + rel_idx
         vals_lower = [str(v).strip().lower() for v in row]
         row_str = " ".join(v for v in vals_lower if v not in ("", "nan", "none", "null"))
         if not row_str:
@@ -686,13 +720,16 @@ def parse_fno(df_raw: pd.DataFrame, is_shared_sheet: bool = False) -> tuple[list
             break
 
         if name_lower.startswith("grand total") or name_lower in ("total", "total:") or any(name_lower.startswith(x) for x in ("sub total", "subtotal", "total f", "total ")):
-            if len(rows) > 0 and name_lower.startswith("grand total"):
-                totals["qty"] = _sf(row.iloc[qty_col]) if len(row) > qty_col else totals["qty"]
-                totals["buy_value"] = _sf(row.iloc[buy_col]) if len(row) > buy_col else totals["buy_value"]
-                totals["sell_value"] = _sf(row.iloc[sell_col]) if len(row) > sell_col else totals["sell_value"]
-                if tot_col is not None and len(row) > tot_col:
-                    totals["total"] = _sf(row.iloc[tot_col])
-                grand_total_seen = True
+            is_sub = any(name_lower.startswith(x) for x in ("sub total", "subtotal"))
+            should_break = name_lower.startswith("grand total") or (not is_sub and not _has_upcoming_section(df_raw, cur_pos, is_fno=True))
+            if should_break:
+                if len(rows) > 0:
+                    totals["qty"] = _sf(row.iloc[qty_col]) if len(row) > qty_col else totals["qty"]
+                    totals["buy_value"] = _sf(row.iloc[buy_col]) if len(row) > buy_col else totals["buy_value"]
+                    totals["sell_value"] = _sf(row.iloc[sell_col]) if len(row) > sell_col else totals["sell_value"]
+                    if tot_col is not None and len(row) > tot_col:
+                        totals["total"] = _sf(row.iloc[tot_col])
+                    grand_total_seen = True
                 break
             continue
 
