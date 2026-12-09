@@ -379,7 +379,23 @@ else:
                         if _guarded_button("Delete User", selected_user["id"], "delete_user", key="del_btn"):
                             if confirm_text == selected_user["username"]:
                                 try:
-                                    delete_user(selected_user["id"])
+                                    _del_uid = selected_user["id"]
+                                    delete_user(_del_uid)
+                                    clear_user_data_cache(_del_uid)
+                                    for _k in [
+                                        f"last_reconciliation_diff_{_del_uid}",
+                                        f"holdings_reconciliation_active_{_del_uid}",
+                                        f"holdings_broker_detected_{_del_uid}",
+                                        f"corrections_extra_{_del_uid}",
+                                        f"corrections_missing_{_del_uid}",
+                                        f"corrections_qty_diff_{_del_uid}",
+                                        f"recon_3way_data_{_del_uid}",
+                                        f"last_recon_file_{_del_uid}",
+                                        f"recon_user_overrides_{_del_uid}",
+                                        f"recon_just_applied_{_del_uid}",
+                                        "active_user_id",
+                                    ]:
+                                        st.session_state.pop(_k, None)
                                     st.sidebar.success("User deleted")
                                     st.rerun()
                                 except Exception as e:
