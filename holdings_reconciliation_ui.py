@@ -234,7 +234,39 @@ def render_reconciliation_results(user_id: int, token: str, diff: dict):
     cols[c_idx].metric("❌ Missing from Broker", tot_missing, help="You record these, broker doesn't show")
     c_idx += 1
     cols[c_idx].metric("📅 As of", diff.get("comparison_date", "—"))
-    
+
+    with st.container(border=True):
+        st.markdown("**📌 Shares with no dated record — provisional lots**")
+        st.caption(
+            "Creates buy lots only for quantity nothing else explains, using the broker's average cost and the latest "
+            "date the statements allow (never today). Each lot is marked 'date unverified' and is replaced "
+            "automatically when a tradebook, broker lot report or demat record arrives. Upload older holdings "
+            "statements first: the oldest statement showing a stock sets its date."
+        )
+        if st.button("⚡ Create / refresh provisional lots", key=f"prov_lots_btn_{user_id}"):
+            with st.spinner("Rebuilding provisional lots..."):
+                try:
+                    r = requests.post(
+                        f"{API_BASE}/reconciliation/provisional-lots",
+                        data={
+                            "user_id": user_id,
+                            "broker": st.session_state.get(f"holdings_broker_detected_{user_id}", "Zerodha"),
+                        },
+                        headers={"Authorization": f"Bearer {token}"}, timeout=600,
+                    )
+                    r.raise_for_status()
+                    res = r.json()
+                    (st.success if res.get("status") == "success" else st.error)(res.get("message", ""))
+                    if res.get("created"):
+                        st.dataframe(pd.DataFrame(res["created"]), hide_index=True, width="stretch")
+                    if res.get("skipped"):
+                        st.caption("Not created — a record is needed:")
+                        st.dataframe(pd.DataFrame(res["skipped"]), hide_index=True, width="stretch")
+                    _clear_user_cache(user_id)
+                    st.info("Re-upload this holdings statement to see the refreshed comparison.")
+                except Exception as e:
+                    st.error(f"Provisional lots failed: {e}")
+
     st.divider()
     
     # ── MATCHED HOLDINGS (collapsible, read-only) ──
@@ -273,7 +305,11 @@ def render_reconciliation_results(user_id: int, token: str, diff: dict):
                 col_a.markdown(f"**Broker:** `{b_sym}` ({b_isin or 'No ISIN'}) ↔ **Books:** `{y_sym}`")
                 col_b.caption(f"Quantity: **{qty:.0f} shares** @ ₹{avg_cost:.2f}")
 
-                link_checked = col_c.checkbox(f"Link {y_sym} ➔ {canon}", value=True, key=f"alias_chk_{user_id}_{i}")
+                link_checked = col_c.checkbox(
+                    f"Link {y_sym} ➔ {canon}",
+                    value=bool(al.get("match_score", 0) >= 1.0),
+                    key=f"alias_chk_{user_id}_{i}",
+                )
                 if link_checked:
                     corrections_aliases.append({
                         "symbol": canon,
@@ -353,12 +389,11 @@ def render_reconciliation_results(user_id: int, token: str, diff: dict):
                         key=f"qty_diff_px_{user_id}_{i}",
                         help="Sale price per share (defaults to broker's market/avg price)"
                     )
-                    extra_date_kwargs = {"value": default_action_date} if default_action_date else {}
                     date_input = col2b.date_input(
                         "Sell Date",
+                        value=None,
                         key=f"qty_diff_dt_{user_id}_{i}",
-                        help="Date of sale/transfer",
-                        **extra_date_kwargs
+                        help="Real date of sale/transfer",
                     )
                     note_input = st.text_input(
                         "Note (Optional)",
@@ -392,12 +427,11 @@ def render_reconciliation_results(user_id: int, token: str, diff: dict):
                         key=f"qty_diff_px_{user_id}_{i}",
                         help="Purchase price per share"
                     )
-                    extra_date_kwargs = {"value": default_action_date} if default_action_date else {}
                     date_input = col2b.date_input(
                         "Buy Date",
+                        value=None,
                         key=f"qty_diff_dt_{user_id}_{i}",
-                        help="Date of purchase/corporate action",
-                        **extra_date_kwargs
+                        help="Real date of purchase/corporate action",
                     )
                     note_input = st.text_input(
                         "Note (Optional)",
@@ -535,15 +569,12 @@ def render_reconciliation_results(user_id: int, token: str, diff: dict):
                     except Exception:
                         pass
 
-                act_date = adv_dt or ipo_dt or default_action_date
-                if default_action_date and act_date and act_date > default_action_date:
-                    act_date = default_action_date
-                extra_date_kwargs = {"value": act_date} if act_date else {}
+                act_date = adv_dt or ipo_dt
                 date_input = col2b.date_input(
                     "Buy Date",
+                    value=act_date,
                     key=f"extra_date_{user_id}_{i}",
                     help="Actual acquisition date, e.g. from your CAS/2018 statement, IPO listing date, or F&O expiry",
-                    **extra_date_kwargs
                 )
                 
                 default_note = ""
@@ -669,12 +700,11 @@ def render_reconciliation_results(user_id: int, token: str, diff: dict):
                     help="Price at which you sold (if applicable)"
                 )
                 
-                missing_date_kwargs = {"value": default_action_date} if default_action_date else {}
                 date_input = col2b.date_input(
                     "Sell Date",
+                    value=None,
                     key=f"missing_date_{user_id}_{i}",
                     help="Actual sale date",
-                    **missing_date_kwargs
                 )
                 
                 note_input = st.text_input(

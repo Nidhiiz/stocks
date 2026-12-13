@@ -579,7 +579,7 @@ def render_holdings_stock_master_tab(
                     "raw_symbol": st.column_config.TextColumn("Raw Symbol", disabled=True),
                     "isin": st.column_config.TextColumn("Mapped ISIN"),
                     "standard_name": st.column_config.TextColumn("Standard Name", disabled=True),
-                    "canonical_symbol": st.column_config.TextColumn("Canonical", disabled=True),
+                    "canonical_symbol": st.column_config.TextColumn("Canonical"),
                 },
                 hide_index=True,
                 key="editor_resolved",
@@ -588,14 +588,23 @@ def render_holdings_stock_master_tab(
             if st.button("💾 Save Mapping Changes", key="save_mappings_btn"):
                 changed = 0
                 for idx, row in edited_rdf.iterrows():
-                    orig_isin = rdf.iloc[idx]["isin"]
-                    new_isin = row["isin"].strip().upper()
-                    if orig_isin != new_isin and new_isin:
+                    orig_isin = str(rdf.iloc[idx]["isin"] or "").strip().upper()
+                    new_isin = str(row["isin"] or "").strip().upper()
+                    orig_canon = str(rdf.iloc[idx]["canonical_symbol"] or "").strip().upper()
+                    new_canon = str(row["canonical_symbol"] or "").strip().upper()
+                    if new_isin and (orig_isin != new_isin or (new_canon and orig_canon != new_canon)):
                         try:
+                            req_params = {
+                                "user_id": selected_user["id"],
+                                "raw_symbol": row["raw_symbol"],
+                                "broker": row["broker"],
+                                "isin": new_isin,
+                            }
+                            if new_canon and new_canon != orig_canon:
+                                req_params["canonical_symbol"] = new_canon
                             res = requests.post(
                                 f"{API_BASE}/stock-master/link",
-                                params={"user_id": selected_user["id"], "raw_symbol": row["raw_symbol"],
-                                        "broker": row["broker"], "isin": new_isin},
+                                params=req_params,
                                 headers={"Authorization": f"Bearer {st.session_state.token}"}
                             )
                             res.raise_for_status()

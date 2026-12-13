@@ -1414,6 +1414,8 @@ def upload_and_reconcile_broker_pl(
     broker: str = "5paisa",
     segment: str = "ALL",
     manual_mappings: dict = None,
+    period_from: str = "",
+    period_to: str = "",
 ) -> dict:
     """Uploads broker P&L report (Excel) and returns 3-way reconciliation audit."""
     import json
@@ -1425,17 +1427,26 @@ def upload_and_reconcile_broker_pl(
         "broker": broker,
         "segment": segment,
         "manual_mappings": json.dumps(manual_mappings or {}),
+        "period_from": period_from or "",
+        "period_to": period_to or "",
     }
     return _post("/reconciliation/broker-pl-reconcile", files=files, data=data, timeout=60)
 
 
-def save_recon_symbol_mappings(user_id: int, broker: str, mappings: dict, apply_globally: bool = True) -> dict:
-    """Saves verified broker scrip to system stock mappings (server-wide persistent)."""
+def save_recon_symbol_mappings(
+    user_id: int,
+    broker: str,
+    mappings: dict,
+    apply_globally: bool = False,
+    broker_isins: dict | None = None,
+) -> dict:
+    """Saves verified broker scrip to system stock mappings."""
     import json
     return _post("/reconciliation/save-symbol-mapping", data={
         "user_id": user_id,
         "broker": broker,
         "mappings": json.dumps(mappings or {}),
+        "broker_isins": json.dumps(broker_isins or {}),
         "apply_globally": str(apply_globally).lower(),
     })
 
@@ -1448,6 +1459,43 @@ def apply_pl_corrections(user_id: int, broker: str, corrections: list) -> dict:
         "broker": broker,
         "corrections": json.dumps(corrections or []),
     }, timeout=90)
+
+
+def resolve_proven_recon_causes(
+    user_id: int,
+    broker: str,
+    file_hash: str = "",
+    from_date: str = "",
+    to_date: str = "",
+) -> dict:
+    """One-click resolver for all proven causes backed by broker_pnl_lots / corporate actions."""
+    return _post("/reconciliation/resolve-proven", data={
+        "user_id": user_id,
+        "broker": broker,
+        "file_hash": file_hash or "",
+        "from_date": from_date or "",
+        "to_date": to_date or "",
+    }, timeout=90)
+
+
+def undo_recon_batch(user_id: int, batch_id: str = "") -> dict:
+    """Reverts the latest (or specified) Step 3 reconciliation batch."""
+    return _post("/reconciliation/undo-batch", data={
+        "user_id": user_id,
+        "batch_id": batch_id or "",
+    }, timeout=90)
+
+
+def save_recon_acceptances(user_id: int, broker: str, period_from: str, period_to: str, items: list) -> dict:
+    """Accept/revoke explained reconciliation rows (no data change)."""
+    import json
+    return _post("/reconciliation/accept-rows", data={
+        "user_id": user_id,
+        "broker": broker,
+        "period_from": period_from or "",
+        "period_to": period_to or "",
+        "items": json.dumps(items or []),
+    })
 
 
 def resolve_corp_action(
