@@ -1,0 +1,281 @@
+{
+  "ASTRAL_FUT_2027-01-25_0.00": {
+    "bid": null,
+    "ask": null,
+    "spread": null,
+    "ltp": 1255.3,
+    "volume": 29325,
+    "close_date": "2026-12-10",
+    "timestamp": "2026-12-10T09:07:44.533753"
+  },
+  "BIOCON_FUT_2027-01-25_0.00": {
+    "bid": null,
+    "ask": null,
+    "spread": null,
+    "ltp": 398.05,
+    "volume": 795000,
+    "close_date": "2026-12-10",
+    "timestamp": "2026-12-10T09:07:44.533780"
+  },
+  "ITC_FUT_2027-01-25_0.00": {
+    "bid": null,
+    "ask": null,
+    "spread": null,
+    "ltp": 305.0,
+    "volume": 857150,
+    "close_date": "2026-12-10",
+    "timestamp": "2026-12-10T09:07:44.533793"
+  },
+  "PIIND_FUT_2027-01-25_0.00": {
+    "bid": null,
+    "ask": null,
+    "spread": null,
+    "ltp": 1615.6,
+    "volume": 298800,
+    "close_date": "2026-12-10",
+    "timestamp": "2026-12-10T09:07:44.533801"
+  },
+  "TCS_FUT_2027-01-25_0.00": {
+    "bid": null,
+    "ask": null,
+    "spread": null,
+    "ltp": 2717.6,
+    "volume": 330750,
+    "close_date": "2026-12-10",
+    "timestamp": "2026-12-10T09:07:44.533811"
+  },
+  "TMPV_FUT_2027-01-25_0.00": {
+    "bid": null,
+    "ask": null,
+    "spread": null,
+    "ltp": 263.15,
+    "volume": 1020250,
+    "close_date": "2026-12-10",
+    "timestamp": "2026-12-10T09:07:44.533818"
+  },
+  "ASTRAL_FUT_2026-12-29_0.00": {
+    "bid": null,
+    "ask": null,
+    "spread": null,
+    "ltp": 1225.300048828125,
+    "volume": 0,
+    "close_date": "2026-12-10",
+    "timestamp": "2026-12-10T13:38:39.143871"
+  },
+  "BIOCON_FUT_2026-12-29_0.00": {
+    "bid": null,
+    "ask": null,
+    "spread": null,
+    "ltp": 405.79998779296875,
+    "volume": 0,
+    "close_date": "2026-12-10",
+    "timestamp": "2026-12-10T13:38:39.143881"
+  },
+  "ITC_FUT_2026-12-29_0.00": {
+    "bid": null,
+    "ask": null,
+    "spread": null,
+    "ltp": 301.3500061035156,
+    "volume": 0,
+    "close_date": "2026-12-10",
+    "timestamp": "2026-12-10T13:38:39.143885"
+  },
+  "PIIND_FUT_2026-12-29_0.00": {
+    "bid": null,
+    "ask": null,
+    "spread": null,
+    "ltp": 1600.0,
+    "volume": 0,
+    "close_date": "2026-12-10",
+    "timestamp": "2026-12-10T13:38:39.143889"
+  },
+  "TCS_FUT_2026-12-29_0.00": {
+    "bid": null,
+    "ask": null,
+    "spread": null,
+    "ltp": 2680.699951171875,
+    "volume": 0,
+    "close_date": "2026-12-10",
+    "timestamp": "2026-12-10T13:38:39.143893"
+  },
+  "TMPV_FUT_2026-12-29_0.00": {
+    "bid": null,
+    "ask": null,
+    "spread": null,
+    "ltp": 258.8500061035156,
+    "volume": 0,
+    "close_date": "2026-12-10",
+    "timestamp": "2026-12-10T13:38:39.143896"
+  },
+  "BANDHANBNK_CE_2026-12-29_180.00": {
+    "bid": null,
+    "ask": null,
+    "spread": null,
+    "ltp": 0.74,
+    "volume": 1638000,
+    "close_date": "2026-12-10",
+    "timestamp": "2026-12-10T13:37:18.464747"
+  },
+  "TCS_CE_2026-12-29_2700.00": {
+    "bid": null,
+    "ask": null,
+    "spread": null,
+    "ltp": 62.85,
+    "volume": 2172825,
+    "close_date": "2026-12-10",
+    "timestamp": "2026-12-10T13:37:18.464761"
+  },
+  "ASTRAL_PE_2026-12-29_1300.00": {
+    "bid": null,
+    "ask": null,
+    "spread": null,
+    "ltp": 75.5,
+    "volume": 2975,
+    "close_date": "2026-12-10",
+    "timestamp": "2026-12-10T13:37:18.464798"
+  },
+  "BAJAJ-AUTO_PE_2026-12-29_11000.00": {
+    "bid": null,
+    "ask": null,
+    "spread": null,
+    "ltp": 704.35,
+    "volume": 600,
+    "close_date": "2026-12-10",
+    "timestamp": "2026-12-10T13:37:18.464806"
+  },
+  "BAJAJ-AUTO_PE_2026-12-29_10500.00": {
+    "bid": null,
+    "ask": null,
+    "spread": null,
+    "ltp": 295.7,
+    "volume": 14550,
+    "close_date": "2026-12-10",
+    "timestamp": "2026-12-10T13:37:18.464802"
+  },
+  "BANDHANBNK_PE_2026-12-29_165.00": {
+    "bid": null,
+    "ask": null,
+    "spread": null,
+    "ltp": 9.41,
+    "volume": 104400,
+    "close_date": "2026-12-10",
+    "timestamp": "2026-12-10T13:37:18.464809"
+  },
+  "CANBK_PE_2026-12-29_130.00": {
+    "bid": null,
+    "ask": null,
+    "spread": null,
+    "ltp": 0.97,
+    "volume": 5703750,
+    "close_date": "2026-12-10",
+    "timestamp": "2026-12-10T13:37:18.464813"
+  },
+  "CUB_PE_2026-12-29_220.00": {
+    "bid": null,
+    "ask": null,
+    "spread": null,
+    "ltp": 12.5,
+    "volume": 46500,
+    "close_date": "2026-12-10",
+    "timestamp": "2026-12-10T13:37:18.464816"
+  },
+  "HDFCBANK_PE_2026-12-29_720.00": {
+    "bid": null,
+    "ask": null,
+    "spread": null,
+    "ltp": 0.45,
+    "volume": 33800,
+    "close_date": "2026-12-10",
+    "timestamp": "2026-12-10T13:37:18.464820"
+  },
+  "ICICIGI_PE_2026-12-29_1700.00": {
+    "bid": null,
+    "ask": null,
+    "spread": null,
+    "ltp": 49.95,
+    "volume": 33150,
+    "close_date": "2026-12-10",
+    "timestamp": "2026-12-10T13:37:18.464823"
+  },
+  "IDEA_PE_2026-12-29_14.00": {
+    "bid": null,
+    "ask": null,
+    "spread": null,
+    "ltp": 2.29,
+    "volume": 500325,
+    "close_date": "2026-12-10",
+    "timestamp": "2026-12-10T13:37:18.464833"
+  },
+  "IDEA_PE_2026-12-29_12.00": {
+    "bid": null,
+    "ask": null,
+    "spread": null,
+    "ltp": 0.57,
+    "volume": 14152050,
+    "close_date": "2026-12-10",
+    "timestamp": "2026-12-10T13:37:18.464826"
+  },
+  "IDEA_PE_2026-12-29_13.00": {
+    "bid": null,
+    "ask": null,
+    "spread": null,
+    "ltp": 1.33,
+    "volume": 1286550,
+    "close_date": "2026-12-10",
+    "timestamp": "2026-12-10T13:37:18.464830"
+  },
+  "ITC_PE_2026-12-29_300.00": {
+    "bid": 4.2,
+    "ask": 4.3,
+    "spread": 0.1,
+    "ltp": 4.3,
+    "volume": 3991650,
+    "close_date": "2026-12-10",
+    "timestamp": "2026-12-10T13:37:18.464839"
+  },
+  "NTPC_PE_2026-12-29_315.00": {
+    "bid": 4.35,
+    "ask": 4.4,
+    "spread": 0.05,
+    "ltp": 4.5,
+    "volume": 2043000,
+    "close_date": "2026-12-10",
+    "timestamp": "2026-12-10T13:37:18.464844"
+  },
+  "OIL_PE_2026-12-29_430.00": {
+    "bid": 10.0,
+    "ask": 10.3,
+    "spread": 0.3,
+    "ltp": 10.15,
+    "volume": 233800,
+    "close_date": "2026-12-10",
+    "timestamp": "2026-12-10T13:37:18.464849"
+  },
+  "PIIND_PE_2026-12-29_1700.00": {
+    "bid": 108.15,
+    "ask": 110.2,
+    "spread": 2.05,
+    "ltp": 101.5,
+    "volume": 7000,
+    "close_date": "2026-12-10",
+    "timestamp": "2026-12-10T13:37:18.464854"
+  },
+  "TMPV_PE_2026-12-29_260.00": {
+    "bid": 7.25,
+    "ask": 7.3,
+    "spread": 0.05,
+    "ltp": 7.35,
+    "volume": 4937600,
+    "close_date": "2026-12-10",
+    "timestamp": "2026-12-10T13:37:18.464859"
+  },
+  "UPL_PE_2026-12-29_560.00": {
+    "bid": 19.95,
+    "ask": 20.3,
+    "spread": 0.35,
+    "ltp": 20.3,
+    "volume": 373980,
+    "close_date": "2026-12-10",
+    "timestamp": "2026-12-10T13:37:18.464863"
+  }
+}

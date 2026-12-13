@@ -797,6 +797,144 @@ def _ensure_upcoming_corporate_events_table():
     except Exception as e:
         print(f"[Migration] upcoming_corporate_events: {e}")
 
+
+def _ensure_broker_pnl_lots_table():
+    """Broker P&L evidence: lot rows, opening lots and scrip/contract totals exactly as printed by the broker."""
+    try:
+        with engine.connect() as conn:
+            conn.execute(_text("""
+                CREATE TABLE IF NOT EXISTS broker_pnl_lots (
+                    id              INT AUTO_INCREMENT PRIMARY KEY,
+                    user_id         INT NOT NULL,
+                    broker          VARCHAR(30) NOT NULL,
+                    segment         VARCHAR(5) NOT NULL,
+                    record_type     VARCHAR(10) NOT NULL,
+                    statement_from  DATE NULL,
+                    statement_to    DATE NULL,
+                    source_file     VARCHAR(255) NULL,
+                    file_hash       CHAR(32) NOT NULL,
+                    scrip           VARCHAR(150) NOT NULL,
+                    isin            VARCHAR(20) DEFAULT '',
+                    underlying      VARCHAR(60) DEFAULT '',
+                    instrument_type VARCHAR(10) DEFAULT '',
+                    expiry_date     DATE NULL,
+                    strike_price    DOUBLE DEFAULT 0,
+                    quantity        DOUBLE NOT NULL DEFAULT 0,
+                    buy_date        DATE NULL,
+                    buy_rate        DOUBLE NULL,
+                    buy_charges     DOUBLE DEFAULT 0,
+                    buy_value       DOUBLE NULL,
+                    sell_date       DATE NULL,
+                    sell_rate       DOUBLE NULL,
+                    sell_charges    DOUBLE DEFAULT 0,
+                    sell_value      DOUBLE NULL,
+                    st_pnl          DOUBLE DEFAULT 0,
+                    lt_pnl          DOUBLE DEFAULT 0,
+                    intraday_pnl    DOUBLE DEFAULT 0,
+                    total_pnl       DOUBLE DEFAULT 0,
+                    buy_flag        VARCHAR(5) DEFAULT '',
+                    sell_flag       VARCHAR(5) DEFAULT '',
+                    row_no          INT NOT NULL,
+                    created_at      DATETIME DEFAULT CURRENT_TIMESTAMP,
+                    UNIQUE KEY uq_bpl_file_row (user_id, file_hash, row_no),
+                    KEY idx_bpl_user_scrip (user_id, broker, segment, scrip),
+                    KEY idx_bpl_user_isin (user_id, isin),
+                    KEY idx_bpl_user_dates (user_id, sell_date, buy_date)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+            """))
+            conn.commit()
+            print("[Migration] broker_pnl_lots table ensured")
+    except Exception as e:
+        print(f"[Migration] broker_pnl_lots: {e}")
+
+
+def _ensure_position_events_table():
+    """Typed, dated reconciliation events with batch_id for 1-click resolve and atomic undo."""
+    try:
+        with engine.connect() as conn:
+            conn.execute(_text("""
+                CREATE TABLE IF NOT EXISTS position_events (
+                    id               INT AUTO_INCREMENT PRIMARY KEY,
+                    user_id          INT NOT NULL,
+                    batch_id         VARCHAR(40) NOT NULL,
+                    broker           VARCHAR(30) NOT NULL,
+                    segment          VARCHAR(5) NOT NULL,
+                    event_type       VARCHAR(30) NOT NULL,
+                    symbol           VARCHAR(150) NOT NULL,
+                    isin             VARCHAR(20) DEFAULT '',
+                    event_date       DATE NULL,
+                    quantity         DOUBLE DEFAULT 0,
+                    price            DOUBLE DEFAULT 0,
+                    evidence_summary VARCHAR(500) DEFAULT '',
+                    status           VARCHAR(20) NOT NULL DEFAULT 'ACTIVE',
+                    created_at       DATETIME DEFAULT CURRENT_TIMESTAMP,
+                    KEY idx_pe_user_batch (user_id, batch_id),
+                    KEY idx_pe_user_status (user_id, status)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+            """))
+            conn.commit()
+            print("[Migration] position_events table ensured")
+    except Exception as e:
+        print(f"[Migration] position_events: {e}")
+
+
+def _ensure_recon_acceptances_table():
+    """Reconciliation rows the user accepted as explained. No trade data is changed."""
+    try:
+        with engine.connect() as conn:
+            conn.execute(_text("""
+                CREATE TABLE IF NOT EXISTS recon_acceptances (
+                    id                  INT AUTO_INCREMENT PRIMARY KEY,
+                    user_id             INT NOT NULL,
+                    broker              VARCHAR(30) NOT NULL,
+                    segment             VARCHAR(5) NOT NULL,
+                    period_from         DATE NOT NULL,
+                    period_to           DATE NOT NULL,
+                    row_key             VARCHAR(150) NOT NULL,
+                    accepted_difference DOUBLE NOT NULL,
+                    reason_code         VARCHAR(40) NOT NULL,
+                    note                VARCHAR(500) DEFAULT '',
+                    status              VARCHAR(10) NOT NULL DEFAULT 'ACTIVE',
+                    created_at          DATETIME DEFAULT CURRENT_TIMESTAMP,
+                    UNIQUE KEY uq_ra (user_id, broker, segment, period_from, period_to, row_key),
+                    KEY idx_ra_user (user_id, status)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+            """))
+            conn.commit()
+            print("[Migration] recon_acceptances table ensured")
+    except Exception as e:
+        print(f"[Migration] recon_acceptances: {e}")
+
+
+def _ensure_broker_holding_snapshots_table():
+    """Every uploaded broker holdings statement, kept as dated evidence for provisional lots."""
+    try:
+        with engine.connect() as conn:
+            conn.execute(_text("""
+                CREATE TABLE IF NOT EXISTS broker_holding_snapshots (
+                    id           INT AUTO_INCREMENT PRIMARY KEY,
+                    user_id      INT NOT NULL,
+                    broker       VARCHAR(30) NOT NULL,
+                    as_of_date   DATE NOT NULL,
+                    source_file  VARCHAR(255) NULL,
+                    file_hash    CHAR(32) NOT NULL,
+                    row_no       INT NOT NULL,
+                    symbol       VARCHAR(150) NOT NULL,
+                    isin         VARCHAR(20) DEFAULT '',
+                    quantity     DOUBLE NOT NULL,
+                    qty_long_term DOUBLE NULL,
+                    avg_cost     DOUBLE NULL,
+                    market_price DOUBLE NULL,
+                    created_at   DATETIME DEFAULT CURRENT_TIMESTAMP,
+                    UNIQUE KEY uq_bhs (user_id, file_hash, row_no),
+                    KEY idx_bhs_user_date (user_id, broker, as_of_date)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+            """))
+            conn.commit()
+            print("[Migration] broker_holding_snapshots table ensured")
+    except Exception as e:
+        print(f"[Migration] broker_holding_snapshots: {e}")
+
 _MIGRATIONS_RUN = False
 
 def run_all_migrations():
@@ -827,4 +965,8 @@ def run_all_migrations():
     _ensure_data_source_sync_status_table()
     _ensure_transactions_trade_id_default()
     _ensure_upcoming_corporate_events_table()
+    _ensure_broker_pnl_lots_table()
+    _ensure_position_events_table()
+    _ensure_recon_acceptances_table()
+    _ensure_broker_holding_snapshots_table()
     print("[Migration] All startup database migrations completed.")
