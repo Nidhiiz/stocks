@@ -9,7 +9,9 @@ Performs 3-Way Reconciliation across:
 
 import io
 import re
+import hashlib
 import logging
+from collections import defaultdict
 from typing import Optional, Dict, Any, List
 from datetime import datetime
 import pandas as pd
@@ -17,6 +19,7 @@ from sqlalchemy import text as _sa_text, bindparam
 from sqlalchemy.orm import Session
 from backend.database import SessionLocal
 from backend.parsers import fivepaisa_pl_report
+from backend.parsers.date_utils import to_iso_date
 from backend.services.ledger_service import get_ledger_reconciliation
 
 logger = logging.getLogger(__name__)
@@ -115,6 +118,394 @@ def _normalize_fno_contract_key(und: str, expiry: Any, itype: str, strike: Any) 
     return f"{u}_{exp_str}_{t}_{s}" 
 
 
+def _lot_evidence_for_hash(db, user_id: int, file_hash: str) -> tuple[dict, dict, dict]:
+    """Load Equity LOT, Equity OPENING, and F&O starred LOT rows for a stored file_hash."""
+    eq_lots: dict[str, list[dict]] = defaultdict(list)
+    eq_opening: dict[str, list[dict]] = defaultdict(list)
+    fno_starred: dict[str, list[dict]] = defaultdict(list)
+    if not file_hash:
+        return eq_lots, eq_opening, fno_starred
+    try:
+        rows = db.execute(text("""
+            SELECT segment, record_type, scrip, isin, underlying, instrument_type, expiry_date, strike_price,
+                   quantity, buy_date, buy_rate, buy_flag, sell_date, sell_rate, sell_flag, total_pnl
+            FROM broker_pnl_lots
+            WHERE user_id = :uid AND file_hash = :h
+            ORDER BY row_no
+        """), {"uid": user_id, "h": file_hash}).fetchall()
+    except Exception:
+        return eq_lots, eq_opening, fno_starred
+
+    for r in rows:
+        seg = str(r.segment or "").upper()
+        rtype = str(r.record_type or "").upper()
+        scrip = str(r.scrip or "").strip().upper()
+        isin = str(r.isin or "").strip().upper()
+        item = {
+            "scrip": scrip,
+            "isin": isin,
+            "underlying": str(r.underlying or "").strip().upper(),
+            "instrument_type": str(r.instrument_type or "").strip().upper(),
+            "expiry_date": str(r.expiry_date)[:10] if r.expiry_date else "",
+            "strike_price": float(r.strike_price or 0.0),
+            "quantity": float(r.quantity or 0.0),
+            "buy_date": str(r.buy_date)[:10] if r.buy_date else "",
+            "buy_rate": float(r.buy_rate) if r.buy_rate is not None else None,
+            "buy_flag": str(r.buy_flag or "").strip(),
+            "sell_date": str(r.sell_date)[:10] if r.sell_date else "",
+            "sell_rate": float(r.sell_rate) if r.sell_rate is not None else None,
+            "sell_flag": str(r.sell_flag or "").strip(),
+            "total_pnl": float(r.total_pnl or 0.0),
+        }
+        if seg == "EQ" and rtype == "LOT":
+            if isin:
+                eq_lots[isin].append(item)
+            if scrip and scrip != isin:
+                eq_lots[scrip].append(item)
+        elif seg == "EQ" and rtype == "OPENING":
+            if scrip:
+                eq_opening[scrip].append(item)
+        elif seg == "FNO" and rtype == "LOT" and (item["buy_flag"] == "*" or item["sell_flag"] == "*"):
+            if scrip:
+                fno_starred[scrip].append(item)
+    return eq_lots, eq_opening, fno_starred
+
+
+def _get_latest_active_batch(db, user_id: int) -> str:
+    try:
+        row = db.execute(text("""
+            SELECT batch_id FROM position_events
+            WHERE user_id = :uid AND status = 'ACTIVE'
+            ORDER BY id DESC LIMIT 1
+        """), {"uid": user_id}).first()
+        return str(row[0]) if row and row[0] else ""
+    except Exception:
+        return ""
+
+
+def _store_broker_evidence(
+    db,
+    user_id: int,
+    broker: str,
+    file_bytes: bytes,
+    source_file: str,
+    from_date: str,
+    to_date: str,
+    parsed: dict,
+) -> dict:
+    """Save the broker's own figures (lots, opening lots, totals). Re-uploading a file replaces its rows."""
+    fhash = hashlib.md5(file_bytes or b"").hexdigest()
+
+    def _p(rec: dict, row_no: int) -> dict:
+        def f(k):
+            v = rec.get(k)
+            return None if v is None else float(v)
+        return {
+            "uid": user_id,
+            "broker": broker,
+            "seg": rec.get("segment", "EQ"),
+            "rtype": rec["record_type"],
+            "sfrom": from_date or None,
+            "sto": to_date or None,
+            "src": (source_file or "")[:255],
+            "fhash": fhash,
+            "scrip": str(rec.get("scrip") or "")[:150],
+            "isin": str(rec.get("isin") or "")[:20],
+            "und": str(rec.get("underlying") or "")[:60],
+            "itype": str(rec.get("instrument_type") or "")[:10],
+            "exp": rec.get("expiry_date"),
+            "strike": float(rec.get("strike_price") or 0.0),
+            "qty": float(rec.get("quantity") or 0.0),
+            "bdate": rec.get("buy_date"),
+            "brate": f("buy_rate"),
+            "bchg": float(rec.get("buy_charges") or 0.0),
+            "bval": f("buy_value"),
+            "sdate": rec.get("sell_date"),
+            "srate": f("sell_rate"),
+            "schg": float(rec.get("sell_charges") or 0.0),
+            "sval": f("sell_value"),
+            "st": float(rec.get("st_pnl") or 0.0),
+            "lt": float(rec.get("lt_pnl") or 0.0),
+            "intra": float(rec.get("intraday_pnl") or 0.0),
+            "total": float(rec.get("total_pnl") or 0.0),
+            "bflag": rec.get("buy_flag", "") or "",
+            "sflag": rec.get("sell_flag", "") or "",
+            "row_no": row_no,
+        }
+
+    payloads = [_p(r, int(r["row_no"])) for r in parsed.get("lots", []) or []]
+
+    for i, r in enumerate(parsed.get("equity", []) or []):
+        payloads.append(_p({
+            "record_type": "SCRIP",
+            "segment": "EQ",
+            "scrip": r.get("company"),
+            "isin": r.get("isin"),
+            "quantity": r.get("qty"),
+            "buy_value": r.get("buy_value"),
+            "sell_value": r.get("sell_value"),
+            "buy_charges": r.get("buy_charges"),
+            "sell_charges": r.get("sell_charges"),
+            "st_pnl": r.get("short_term_pnl"),
+            "lt_pnl": r.get("long_term_pnl"),
+            "intraday_pnl": r.get("intraday_pnl"),
+            "total_pnl": r.get("total_pnl"),
+        }, 900_000_000 + i))
+
+    for i, r in enumerate(parsed.get("fno", []) or []):
+        exp = str(r.get("expiry") or "")
+        payloads.append(_p({
+            "record_type": "SCRIP",
+            "segment": "FNO",
+            "scrip": r.get("contract_name"),
+            "underlying": r.get("symbol"),
+            "instrument_type": r.get("instrument_type"),
+            "expiry_date": to_iso_date(exp) if re.search(r"\d{4}", exp) else None,
+            "strike_price": r.get("strike"),
+            "quantity": r.get("qty"),
+            "buy_value": r.get("buy_value"),
+            "sell_value": r.get("sell_value"),
+            "buy_charges": r.get("buy_charges"),
+            "sell_charges": r.get("sell_charges"),
+            "total_pnl": r.get("total_pnl"),
+        }, 950_000_000 + i))
+
+    db.execute(
+        text("DELETE FROM broker_pnl_lots WHERE user_id = :uid AND file_hash = :h"),
+        {"uid": user_id, "h": fhash},
+    )
+    if payloads:
+        stmt = text("""
+            INSERT IGNORE INTO broker_pnl_lots
+            (user_id, broker, segment, record_type, statement_from, statement_to, source_file, file_hash,
+             scrip, isin, underlying, instrument_type, expiry_date, strike_price, quantity,
+             buy_date, buy_rate, buy_charges, buy_value, sell_date, sell_rate, sell_charges, sell_value,
+             st_pnl, lt_pnl, intraday_pnl, total_pnl, buy_flag, sell_flag, row_no)
+            VALUES
+            (:uid, :broker, :seg, :rtype, :sfrom, :sto, :src, :fhash,
+             :scrip, :isin, :und, :itype, :exp, :strike, :qty,
+             :bdate, :brate, :bchg, :bval, :sdate, :srate, :schg, :sval,
+             :st, :lt, :intra, :total, :bflag, :sflag, :row_no)
+        """)
+        for i in range(0, len(payloads), 1000):
+            db.execute(stmt, payloads[i:i + 1000])
+    db.commit()
+
+    summary = {"total": 0, "lots": 0, "opening": 0, "scrip": 0, "starred": 0, "file_hash": fhash}
+    for r in db.execute(text("""
+        SELECT record_type, COUNT(*) AS n,
+               SUM(CASE WHEN buy_flag = '*' OR sell_flag = '*' THEN 1 ELSE 0 END) AS starred
+        FROM broker_pnl_lots
+        WHERE user_id = :uid AND file_hash = :h
+        GROUP BY record_type
+    """), {"uid": user_id, "h": fhash}).fetchall():
+        n = int(r.n or 0)
+        summary["total"] += n
+        summary["starred"] += int(r.starred or 0)
+        summary[{"LOT": "lots", "OPENING": "opening", "SCRIP": "scrip"}.get(r.record_type, "scrip")] += n
+
+    preview = []
+    for r in db.execute(text("""
+        SELECT segment, record_type, scrip, isin, quantity,
+               buy_date, buy_rate, buy_flag, sell_date, sell_rate, sell_flag, total_pnl
+        FROM broker_pnl_lots
+        WHERE user_id = :uid AND file_hash = :h
+          AND (record_type = 'OPENING' OR buy_flag = '*' OR sell_flag = '*')
+        ORDER BY record_type, scrip, buy_date
+        LIMIT 500
+    """), {"uid": user_id, "h": fhash}).fetchall():
+        preview.append({
+            "Segment": r.segment,
+            "Type": r.record_type,
+            "Scrip": r.scrip,
+            "ISIN": r.isin,
+            "Qty": float(r.quantity or 0),
+            "Buy Date": str(r.buy_date or ""),
+            "Buy Rate": r.buy_rate,
+            "Buy *": r.buy_flag,
+            "Sell Date": str(r.sell_date or ""),
+            "Sell Rate": r.sell_rate,
+            "Sell *": r.sell_flag,
+            "Broker P&L": float(r.total_pnl or 0),
+        })
+    return {"summary": summary, "preview": preview}
+
+
+_ACCEPT_REASONS = {
+    "SAME_DAY_LOT_ORDER": "Same-day lots consumed in a different order; reverses when the remaining shares are sold",
+    "INTRADAY_FIRST_PAIRING": "Broker pairs same-day trades before FIFO; reverses when the open position closes",
+    "BROKER_RATE_BASIS": "Broker P&L rate differs from the tradebook/contract-note rate (charges or rounding)",
+    "BROKER_REPORTS_DISAGREE": "Broker's own reports disagree; project follows the tradebook/contract note",
+    "OTHER": "Other",
+}
+
+_NEXT_STEP = {
+    "STARRED_LOT": "Nothing to type: press Resolve All Proven (broker lot rows give the date and cost).",
+    "OPENING_LOT": "Nothing to type: press Resolve All Proven (broker lot rows give the date and cost).",
+    "OPENING_POSITION_LOT": "Nothing to type: press Resolve All Proven (Opening Position block gives the date and cost).",
+    "FNO_CA_ADJUSTMENT": "Nothing to type: press Resolve All Proven (broker * adjustment legs).",
+    "FNO_EXPIRY_CLOSE": "Nothing to type: press Resolve All Proven (expiry leg at the broker's closing value).",
+    "CORPORATE_ACTION_LOT": "No entry here. Check the bonus/split/demerger (ratio, ex-date) and the ISIN mapping in Corporate Actions.",
+    "AMBIGUOUS_LOT": "Compare the broker's lot rows with the tradebook for this scrip by hand before adding anything.",
+    "BROKER_DISPUTED": "Keep the project cost. If the broker's nil cost is wrong, ask the broker to correct it; otherwise accept it as disputed.",
+    "NEEDS_OLDER_TRADEBOOK": (
+        "Buy date and price come from: the contract note or tradebook of the purchase; the broker P&L for the year "
+        "of sale (lot rows); the demat transaction statement (transfers in, IPO credits); otherwise a provisional "
+        "lot from the earliest holdings statement."
+    ),
+}
+
+
+def _eq_row_key(r: dict) -> str:
+    return f"{str(r.get('symbol') or '').strip().upper()}|{str(r.get('term') or '').strip()}"[:150]
+
+
+def _fno_row_key(r: dict) -> str:
+    return str(r.get("contract") or "").strip().upper()[:150]
+
+
+def _accept_eligible(r: dict, segment: str) -> bool:
+    """Only rows where quantities agree and nothing is missing may be accepted."""
+    if str(r.get("status") or "") not in ("DISCREPANCY", "ACCEPTED"):
+        return False
+    if abs(float(r.get("broker_qty") or 0) - float(r.get("project_qty") or 0)) > 0.001:
+        return False
+    if segment == "EQ" and float(r.get("unmatched_qty") or 0) > 0.001:
+        return False
+    return True
+
+
+def _next_step(r: dict) -> str:
+    cause = str(r.get("proven_cause") or "")
+    qty_ok = abs(float(r.get("broker_qty") or 0) - float(r.get("project_qty") or 0)) < 0.001
+    uq = float(r.get("unmatched_qty") or 0)
+    if cause in _NEXT_STEP and not (cause == "NEEDS_OLDER_TRADEBOOK" and qty_ok and uq < 0.001):
+        return _NEXT_STEP[cause]
+    st_code = str(r.get("status") or "")
+    if st_code == "UNMAPPED_SCRIP":
+        return "Map the scrip in the Scrip Mapping tab."
+    if st_code == "MISSING_IN_TRADEBOOK" or (not qty_ok and float(r.get("broker_qty") or 0) > float(r.get("project_qty") or 0)):
+        return (
+            "A sale is missing from the tradebook (buyback, tender, OFS, off-market). Date and price: the corporate "
+            "action record, the demat statement debit, or the contract note."
+        )
+    if st_code == "EXTRA_IN_PROJECT" or not qty_ok:
+        return (
+            "The project has a sale the broker does not report here: check for a duplicate upload, another account, "
+            "or a sale in another period."
+        )
+    return (
+        "No data entry: quantities agree, so no trade is missing. Compare the broker's lot rows with the tradebook — "
+        "same-day lot order, same-day pairing, or a different rate for the same trade — and accept with a reason."
+    )
+
+
+def _apply_acceptances(db, user_id: int, broker: str, from_date: str, to_date: str,
+                       equity_comparison: list, fno_comparison: list) -> dict:
+    out = {"rows": 0, "amount": 0.0, "eq_rows": 0}
+    acc = {}
+    try:
+        for a in db.execute(text("""
+            SELECT segment, row_key, accepted_difference, reason_code, note
+            FROM recon_acceptances
+            WHERE user_id = :uid AND broker = :brk AND period_from = :f AND period_to = :t AND status = 'ACTIVE'
+        """), {"uid": user_id, "brk": broker, "f": from_date, "t": to_date}).fetchall():
+            acc[(a.segment, a.row_key)] = a
+    except Exception:
+        return out
+    for seg, rows, keyf in (("EQ", equity_comparison, _eq_row_key), ("FNO", fno_comparison, _fno_row_key)):
+        for r in rows:
+            a = acc.get((seg, keyf(r)))
+            if not a:
+                continue
+            if _accept_eligible(r, seg) and abs(float(a.accepted_difference) - float(r.get("difference") or 0)) <= 1.0:
+                r["status"] = "ACCEPTED"
+                r["accept_reason"] = a.reason_code
+                r["accept_note"] = a.note or ""
+                r["diagnosis"] = f"Accepted — {_ACCEPT_REASONS.get(a.reason_code, a.reason_code)}" + (f": {a.note}" if a.note else "")
+                out["rows"] += 1
+                out["amount"] += float(r.get("difference") or 0)
+                if seg == "EQ":
+                    out["eq_rows"] += 1
+            else:
+                r["diagnosis"] = f"{r.get('diagnosis', '')} (earlier acceptance lapsed: the figures changed)"
+    return out
+
+
+def save_recon_acceptances(user_id: int, broker: str, period_from: str, period_to: str,
+                           items: list, db: Optional[Session] = None) -> dict:
+    own = db is None
+    db = db or SessionLocal()
+    try:
+        f, t = to_iso_date(period_from), to_iso_date(period_to)
+        if not f or not t:
+            return {"status": "error", "message": "Statement period is missing.", "errors": []}
+        errors, n_acc, n_rev = [], 0, 0
+        for it in items or []:
+            seg = "FNO" if str(it.get("segment", "")).upper() == "FNO" else "EQ"
+            key = str(it.get("row_key") or "")[:150]
+            if not key:
+                continue
+            params = {"uid": user_id, "brk": broker, "seg": seg, "f": f, "t": t, "k": key}
+            if not it.get("accept"):
+                res = db.execute(text("""
+                    UPDATE recon_acceptances SET status = 'REVOKED'
+                    WHERE user_id = :uid AND broker = :brk AND segment = :seg
+                      AND period_from = :f AND period_to = :t AND row_key = :k AND status = 'ACTIVE'
+                """), params)
+                n_rev += int(res.rowcount or 0)
+                continue
+            code = str(it.get("reason_code") or "").upper()
+            note = str(it.get("note") or "").strip()[:500]
+            if code not in _ACCEPT_REASONS:
+                errors.append(f"{key}: choose a reason.")
+                continue
+            if code == "OTHER" and not note:
+                errors.append(f"{key}: write a note for 'Other'.")
+                continue
+            db.execute(text("""
+                INSERT INTO recon_acceptances
+                (user_id, broker, segment, period_from, period_to, row_key, accepted_difference, reason_code, note, status)
+                VALUES (:uid, :brk, :seg, :f, :t, :k, :d, :c, :n, 'ACTIVE')
+                ON DUPLICATE KEY UPDATE accepted_difference = VALUES(accepted_difference),
+                    reason_code = VALUES(reason_code), note = VALUES(note), status = 'ACTIVE', created_at = NOW()
+            """), {**params, "d": float(it.get("difference") or 0), "c": code, "n": note})
+            n_acc += 1
+        if errors:
+            db.rollback()
+            return {"status": "error", "message": "Nothing was saved.", "errors": errors}
+        db.commit()
+        return {"status": "success", "message": f"Accepted {n_acc} row(s); revoked {n_rev}.", "errors": []}
+    except Exception as e:
+        db.rollback()
+        logger.error(f"[PL_Reconciliation] save_recon_acceptances failed: {e}", exc_info=True)
+        return {"status": "error", "message": str(e), "errors": [str(e)]}
+    finally:
+        if own:
+            db.close()
+
+
+def _provisional_flags(db, user_id: int, from_date: str, to_date: str) -> dict:
+    out = defaultdict(set)
+    try:
+        rows = db.execute(text("""
+            SELECT p.symbol, p.term_type, p.buy_date
+            FROM pnl p
+            JOIN transactions t ON t.user_id = p.user_id AND t.symbol = p.symbol AND t.trade_date = p.buy_date
+              AND t.trade_type = 'BUY' AND t.source_file = 'PL_Reconciliation_Provisional'
+            WHERE p.user_id = :uid AND p.sell_date >= :f AND p.sell_date <= :t
+        """), {"uid": user_id, "f": from_date, "t": to_date}).fetchall()
+    except Exception:
+        return out
+    for r in rows:
+        s = str(r.symbol or "").upper()
+        if "SHORT" in str(r.term_type or "").upper():
+            out[s].add("holding period unverified (provisional lot; the real buy date may make this long-term)")
+        elif str(r.buy_date)[:10] > "2018-01-31":
+            out[s].add("acquisition date unverified (provisional lot; if bought on or before 31.01.2018 the grandfathered cost may apply)")
+    return out
+
+
 def reconcile_broker_pl(
     user_id: int,
     file_bytes: bytes,
@@ -122,6 +513,9 @@ def reconcile_broker_pl(
     segment: str = "ALL",
     db: Optional[Session] = None,
     manual_mappings: Optional[Dict[str, str]] = None,
+    period_from: Optional[str] = None,
+    period_to: Optional[str] = None,
+    source_file: str = "",
 ) -> Dict[str, Any]:
     """
     Core function for 3-way reconciliation:
@@ -161,6 +555,24 @@ def reconcile_broker_pl(
             y = now.year if now.month >= 4 else now.year - 1
             from_date = f"{y}-04-01"
             to_date = f"{y+1}-03-31"
+
+        # Manual period override (for headers the parser reads wrongly, e.g. IIFL '04/01/2026 to 30/11/2026')
+        parsed_period = f"{from_date} to {to_date}"
+        period_overridden = False
+        ov_f = to_iso_date(period_from) if period_from else None
+        ov_t = to_iso_date(period_to) if period_to else None
+        if ov_f and ov_t and ov_f <= ov_t:
+            from_date, to_date = ov_f, ov_t
+            date_range_str = f"{ov_f} to {ov_t}"
+            period_overridden = True
+
+        # Save the broker's own evidence (never touches transactions)
+        evidence = {"summary": {}, "preview": []}
+        try:
+            evidence = _store_broker_evidence(db, user_id, broker, file_bytes, source_file, from_date, to_date, parsed)
+        except Exception as ev_err:
+            db.rollback()
+            logger.warning(f"[PL_Reconciliation] could not store broker evidence: {ev_err}")
 
         broker_eq_rows = parsed.get("equity", []) if segment_mode in ("ALL", "EQ") else []
         broker_eq_totals = parsed.get("eq_totals", {}) if segment_mode in ("ALL", "EQ") else {}
@@ -321,6 +733,7 @@ def reconcile_broker_pl(
         # ── 3. Fetch Project FIFO Equity Realized P&L (Delivery + Intraday) ────
         project_eq_map = {}
         project_eq_alias_lookup = {}
+        unmatched_qty_by_canon: dict[str, float] = {}
         if effective_eq:
             # A. Delivery P&L from `pnl` table (with STCG/LTCG term breakdown)
             eq_pnl_query = text("""
@@ -480,6 +893,23 @@ def reconcile_broker_pl(
                 entry["intraday_pnl"] += float(r.tot_gross_pnl or 0.0)
                 entry["total_pnl"] += float(r.tot_gross_pnl or 0.0)
 
+            # Sales with no matching buy (engine leaves buy_date NULL, gross P&L 0)
+            for ur in db.execute(
+                text("""
+                    SELECT symbol, SUM(quantity) AS q
+                    FROM pnl
+                    WHERE user_id = :uid
+                      AND buy_date IS NULL
+                      AND sell_date >= :fdate
+                      AND sell_date <= :tdate
+                    GROUP BY symbol
+                """),
+                {"uid": user_id, "fdate": from_date, "tdate": to_date},
+            ).fetchall():
+                rs = str(ur.symbol or "").strip().upper()
+                ck = raw_pnl_to_canon.get(rs, rs)
+                unmatched_qty_by_canon[ck] = unmatched_qty_by_canon.get(ck, 0.0) + float(ur.q or 0.0)
+
             # Build fast lookup alias dictionary
             for c_sym, c_data in project_eq_map.items():
                 project_eq_alias_lookup[c_sym] = c_sym
@@ -590,26 +1020,31 @@ def reconcile_broker_pl(
         # Aggregate lot-level broker rows by (company, isin, term) so multi-lot reports
         # (e.g. PL_Summ_*.xls) are compared at scrip+term level rather than lot-by-lot.
         agg_broker_eq: dict[tuple[str, str, str], dict] = {}
+        broker_charges_added_back = 0.0
         for b in broker_eq_rows:
             c_key = str(b.get("company", "")).strip().upper()
             i_key = str(b.get("isin", "")).strip().upper()
             t_key = str(b.get("term", "Combined")).strip()
-            gk = (c_key, i_key, t_key)
-            if gk not in agg_broker_eq:
-                agg_broker_eq[gk] = {
-                    "company": c_key,
-                    "isin": i_key,
-                    "term": t_key,
-                    "qty": float(b.get("qty", 0.0) or 0.0),
-                    "buy_value": float(b.get("buy_value", 0.0) or 0.0),
-                    "sell_value": float(b.get("sell_value", 0.0) or 0.0),
-                    "total_pnl": float(b.get("total_pnl", 0.0) or 0.0),
-                }
-            else:
-                agg_broker_eq[gk]["qty"] += float(b.get("qty", 0.0) or 0.0)
-                agg_broker_eq[gk]["buy_value"] += float(b.get("buy_value", 0.0) or 0.0)
-                agg_broker_eq[gk]["sell_value"] += float(b.get("sell_value", 0.0) or 0.0)
-                agg_broker_eq[gk]["total_pnl"] += float(b.get("total_pnl", 0.0) or 0.0)
+            bch = float(b.get("buy_charges", 0.0) or 0.0)
+            sch = float(b.get("sell_charges", 0.0) or 0.0)
+            # Brokers that put charges inside Buy/Sell Value (IIFL) are restated on a
+            # before-charges basis so they compare like-for-like with project FIFO P&L.
+            broker_charges_added_back += bch + sch
+            agg = agg_broker_eq.setdefault((c_key, i_key, t_key), {
+                "company": c_key,
+                "isin": i_key,
+                "term": t_key,
+                "qty": 0.0,
+                "buy_value": 0.0,
+                "sell_value": 0.0,
+                "total_pnl": 0.0,
+                "charges": 0.0,
+            })
+            agg["qty"] += float(b.get("qty", 0.0) or 0.0)
+            agg["buy_value"] += float(b.get("buy_value", 0.0) or 0.0) - bch
+            agg["sell_value"] += float(b.get("sell_value", 0.0) or 0.0) + sch
+            agg["total_pnl"] += float(b.get("total_pnl", 0.0) or 0.0) + bch + sch
+            agg["charges"] += bch + sch
         broker_eq_rows = list(agg_broker_eq.values())
 
         # Count occurrences per broker scrip to handle multi-row holding terms (STCG vs LTCG)
@@ -871,26 +1306,34 @@ def reconcile_broker_pl(
                 sell_val_diff = round(b_sell - p_cmp_sell, 2)
 
                 is_exact_match = qty_matched and abs(diff) <= 2.0 and abs(buy_val_diff) <= 5.0 and abs(sell_val_diff) <= 5.0
-                is_tax_match = qty_matched and (abs(net_variance) <= 10.0 or is_rounding_diff)
+                unmatched_q = unmatched_qty_by_canon.get(resolved_proj_key, 0.0)
 
-                if is_exact_match or is_tax_match or is_rounding_diff:
+                if (is_exact_match or (qty_matched and is_rounding_diff)) and unmatched_q < 0.001:
                     matched_count += 1
-                    if is_exact_match or is_rounding_diff:
-                        diag = "Exact Trade Match"
-                        status_str = "MATCHED"
-                    else:
-                        diag = f"Trade P&L match after allocated charges/taxes (approx. ₹{allocated_tax:.2f})"
-                        status_str = "MATCHED_WITH_TAX"
+                    diag = "Exact Trade Match" if is_exact_match else "Match within per-share rounding"
+                    status_str = "MATCHED"
+                elif (qty_matched and unmatched_q < 0.001 and abs(buy_val_diff) <= 5.0
+                      and b_sell > 0 and abs(sell_val_diff) <= 0.001 * b_sell):
+                    matched_count += 1
+                    status_str = "MATCHED_WITH_TAX"
+                    diag = (f"Matched except ₹{sell_val_diff:,.2f} in sale value (≤0.1%): brokerage is inside the "
+                            f"tradebook net rate but inside the broker's charges, not its sale rate")
                 else:
                     discrepancy_count += 1
-                    if not qty_matched:
+                    if unmatched_q > 0.001:
+                        diag = (
+                            f"Opening lot missing: {unmatched_q:g} share(s) sold with no matching buy in the "
+                            f"uploaded tradebook. Upload older tradebooks, or record the opening lot with its "
+                            f"real buy date and cost."
+                        )
+                    elif not qty_matched:
                         if b_qty > p_cmp_qty:
                             diag = f"Missing {b_qty - p_cmp_qty:g} sold shares in tradebook (e.g. Buyback / Tender)"
                         else:
                             diag = f"Excess {p_cmp_qty - b_qty:g} sold shares in project"
                     elif abs(buy_val_diff) > 5.0:
                         if p_cmp_buy < 0.01 and matched_sym in adverse_fno_underlyings:
-                            diag = f"🛡️ Possible Adverse F&O Physical Delivery ({matched_sym}) — confirm full lot in Holdings Reconcile or sync Buy Cost (System: ₹{p_cmp_buy:,.2f} vs Broker: ₹{b_buy:,.2f})"
+                            diag = f"🛡️ Possible Adverse F&O Physical Delivery ({matched_sym}) (System: ₹{p_cmp_buy:,.2f} vs Broker: ₹{b_buy:,.2f})"
                         else:
                             diag = f"Cost Basis Variance (System: ₹{p_cmp_buy:,.2f} vs Broker: ₹{b_buy:,.2f})"
                     else:
@@ -917,6 +1360,9 @@ def reconcile_broker_pl(
                     "status": status_str,
                     "diagnosis": diag,
                     "match_source": resolution_source,
+                    "broker_isin": isin_key,
+                    "unmatched_qty": round(unmatched_q, 4),
+                    "project_symbols": sorted(proj_data.get("raw_names", [])),
                 })
             elif resolution_source == "IGNORED":
                 pass
@@ -945,6 +1391,9 @@ def reconcile_broker_pl(
                     "status": status_str,
                     "diagnosis": diag,
                     "match_source": resolution_source,
+                    "broker_isin": isin_key,
+                    "unmatched_qty": 0.0,
+                    "project_symbols": [],
                 })
             else:
                 # Stock not recognized
@@ -987,6 +1436,9 @@ def reconcile_broker_pl(
                     "status": status_str,
                     "diagnosis": diag,
                     "match_source": match_src,
+                    "broker_isin": isin_key,
+                    "unmatched_qty": 0.0,
+                    "project_symbols": [],
                 })
 
         synthetic_eq_syms_in_period = set()
@@ -1064,6 +1516,8 @@ def reconcile_broker_pl(
                     "match_source": "PROJECT_ONLY",
                     "has_synthetic": has_synthetic,
                     "has_real_trades": has_real_trades,
+                    "unmatched_qty": round(unmatched_qty_by_canon.get(rem_sym, 0.0), 4),
+                    "project_symbols": sorted(raw_pool),
                 })
 
         # Sort: Discrepancies first, then descending by absolute variance
@@ -1088,10 +1542,15 @@ def reconcile_broker_pl(
             "SEP": "09", "OCT": "10", "NOV": "11", "DEC": "12"
         }
 
+        broker_fno_adj_total = 0.0
         for f_row in broker_fno_rows:
             und = str(f_row.get("symbol", "")).strip().upper()
             cname = str(f_row.get("contract_name", und))
-            b_pnl = float(f_row.get("total_pnl", 0.0))
+            f_bch = float(f_row.get("buy_charges", 0.0) or 0.0)
+            f_sch = float(f_row.get("sell_charges", 0.0) or 0.0)
+            broker_charges_added_back += f_bch + f_sch
+            b_pnl = float(f_row.get("total_pnl", 0.0)) + f_bch + f_sch
+            broker_fno_adj_total += b_pnl
             b_qty = float(f_row.get("qty", 0.0))
             b_exp = f_row.get("expiry")
             b_type = f_row.get("instrument_type") or f_row.get("option_type")
@@ -1156,8 +1615,8 @@ def reconcile_broker_pl(
                             matched_ckey = pk
                             break
 
-            b_buy = float(f_row.get("buy_value", 0.0) or 0.0)
-            b_sell = float(f_row.get("sell_value", 0.0) or 0.0)
+            b_buy = float(f_row.get("buy_value", 0.0) or 0.0) - f_bch
+            b_sell = float(f_row.get("sell_value", 0.0) or 0.0) + f_sch
 
             if p_fno:
                 matched_project_contracts.add(matched_ckey)
@@ -1379,8 +1838,8 @@ def reconcile_broker_pl(
         net_trade_cash_movement = round(sell_turnover - buy_turnover, 2)
 
         # ── 9. Consolidated 3-Way Summary Math ───────────────────────────────
-        b_tot_eq = float(broker_eq_totals.get("total", sum(r["total_pnl"] for r in broker_eq_rows))) if effective_eq else 0.0
-        b_tot_fno = float(broker_fno_totals.get("total", sum(r["total_pnl"] for r in broker_fno_rows))) if effective_fno else 0.0
+        b_tot_eq = round(sum(r["total_pnl"] for r in broker_eq_rows), 2) if effective_eq else 0.0
+        b_tot_fno = round(broker_fno_adj_total, 2) if effective_fno else 0.0
         b_grand_pnl = b_tot_eq + b_tot_fno
 
         p_tot_eq = sum(r["delivery_pnl"] + r["intraday_pnl"] for r in project_eq_map.values()) if effective_eq else 0.0
@@ -1398,7 +1857,7 @@ def reconcile_broker_pl(
         fno_net_settlement = float(ledger_recon.get("fno_net", 0.0))
         total_exchange_settlement = eq_net_settlement + fno_net_settlement
 
-        true_net_gain = round(b_grand_pnl - tot_charges, 2)
+        true_net_gain = round(b_grand_pnl - broker_charges_added_back - tot_charges, 2)
 
         # Build clean master stock list for UI dropdown (strictly canonical symbols only, no ISINs or raw scrips)
         clean_master_symbols = set()
@@ -1430,11 +1889,193 @@ def reconcile_broker_pl(
 
         master_stock_list = sorted(list(clean_master_symbols))
 
+        acc_res = _apply_acceptances(db, user_id, broker, from_date, to_date, equity_comparison, fno_comparison)
+        discrepancy_count = max(0, discrepancy_count - acc_res["eq_rows"])
+
+        # Build proven-cause pre-fill & classification metadata using stored broker_pnl_lots
+        ev_file_hash = str((evidence.get("summary") or {}).get("file_hash") or "")
+        ev_eq_lots, ev_eq_opening, ev_fno_starred = _lot_evidence_for_hash(db, user_id, ev_file_hash)
+
+        proven_items: list[dict] = []
+        auto_resolvable_count = 0
+        processed_scrips: set[str] = set()
+        for eq_r in equity_comparison:
+            st_code = str(eq_r.get("status") or "")
+            if st_code in ("MATCHED", "MATCHED_WITH_TAX", "ACCEPTED"):
+                continue
+            sym = str(eq_r.get("symbol") or "").strip().upper()
+            comp_raw = str(eq_r.get("company_name") or "").strip().upper()
+            isin_k = str(eq_r.get("broker_isin") or "").strip().upper()
+            uq = float(eq_r.get("unmatched_qty") or 0.0)
+            b_q = float(eq_r.get("broker_qty") or 0.0)
+            p_q = float(eq_r.get("project_qty") or 0.0)
+            b_buy = float(eq_r.get("broker_buy_val") or 0.0)
+            p_buy = float(eq_r.get("project_buy_val") or 0.0)
+            diff_val = float(eq_r.get("difference") or 0.0)
+
+            lots_pool = ev_eq_lots.get(isin_k) or ev_eq_lots.get(comp_raw) or ev_eq_lots.get(sym) or []
+            open_pool = ev_eq_opening.get(comp_raw) or ev_eq_opening.get(sym) or []
+            processed_scrips.update({comp_raw, sym})
+            ev_res = {"auto": [], "ca_lots": [], "ambiguous": []}
+            if lots_pool or open_pool:
+                ev_res = _evidence_missing_lots(
+                    db, user_id, sym, isin_k, eq_r.get("project_symbols"),
+                    lots_pool, open_pool, from_date, to_date,
+                )
+            auto_lots = ev_res["auto"]
+
+            if auto_lots:
+                tot_q = sum(x["qty"] for x in auto_lots)
+                w_price = round(sum(x["qty"] * x["price"] for x in auto_lots) / tot_q, 4) if tot_q > 0 else 0.0
+                cause = "STARRED_LOT" if any(x["flag"] == "*" for x in auto_lots) else "OPENING_LOT"
+                eq_r.update(
+                    suggested_buy_date=auto_lots[0]["date"],
+                    suggested_buy_price=w_price,
+                    suggested_lots=auto_lots,
+                    proven_cause=cause,
+                    proven_label=f"{cause}: {len(auto_lots)} broker lot(s), earliest {auto_lots[0]['date']}",
+                )
+                auto_resolvable_count += 1
+                proven_items.append({
+                    "segment": "EQ", "symbol": sym, "cause": cause, "resolvable": True,
+                    "detail": f"Add {tot_q:g} via {len(auto_lots)} broker lot(s) (earliest {auto_lots[0]['date']} @ ₹{w_price:,.2f})",
+                    "variance": diff_val,
+                })
+            else:
+                if ev_res["ca_lots"]:
+                    cause_name = "CORPORATE_ACTION_LOT"
+                    detail = (
+                        f"Broker shows {len(ev_res['ca_lots'])} nil-cost lot(s) (bonus/demerger) missing in project — "
+                        f"check the corporate action and ISIN mapping; not added automatically"
+                    )
+                elif ev_res.get("ambiguous"):
+                    cause_name = "AMBIGUOUS_LOT"
+                    detail = (
+                        "; ".join(sorted({a["reason"] for a in ev_res["ambiguous"]}))[:300]
+                        + " — check this scrip's lots by hand; nothing added automatically"
+                    )
+                elif abs(b_buy) < 0.01 and p_buy > 5.0 and abs(b_q - p_q) < 0.01:
+                    cause_name = "BROKER_DISPUTED"
+                    detail = "Broker shows nil cost while project holds documented buy cost"
+                elif uq > 0.001 or (lots_pool or open_pool):
+                    cause_name = "NEEDS_OLDER_TRADEBOOK"
+                    detail = (
+                        f"Opening lot missing ({uq:g} sh) — no dated broker lot in this file; upload the older "
+                        f"tradebook or the broker P&L for the year of purchase"
+                        if uq > 0.001 else str(eq_r.get("diagnosis") or st_code)
+                    )
+                else:
+                    cause_name = "NEEDS_REVIEW"
+                    detail = str(eq_r.get("diagnosis") or st_code)
+                eq_r.update(
+                    suggested_buy_date="",
+                    suggested_buy_price=None,
+                    suggested_lots=[],
+                    proven_cause=cause_name,
+                    proven_label=detail,
+                )
+                proven_items.append({
+                    "segment": "EQ", "symbol": sym, "cause": cause_name,
+                    "resolvable": False, "detail": detail, "variance": diff_val,
+                })
+
+        # Opening Position lots for stocks with no discrepancy row (held, never sold in the period)
+        for o_scrip, o_pool in ev_eq_opening.items():
+            if o_scrip in processed_scrips:
+                continue
+            res_o = _evidence_missing_lots(
+                db, user_id, o_scrip, "", [o_scrip],
+                ev_eq_lots.get(o_scrip, []), o_pool, from_date, to_date,
+            )
+            if res_o["auto"]:
+                auto_resolvable_count += 1
+                proven_items.append({
+                    "segment": "EQ", "symbol": o_scrip, "cause": "OPENING_POSITION_LOT", "resolvable": True,
+                    "detail": (
+                        f"{len(res_o['auto'])} lot(s) held on {from_date} missing in tradebook "
+                        f"(earliest {res_o['auto'][0]['date']})"
+                    ),
+                    "variance": 0.0,
+                })
+
+        for f_r in fno_comparison:
+            if str(f_r.get("status") or "") in ("MATCHED", "ACCEPTED"):
+                continue
+            cname = str(f_r.get("contract") or "").strip()
+            und = str(f_r.get("underlying") or "").strip().upper()
+            diff_val = float(f_r.get("difference") or 0.0)
+            starred_list = ev_fno_starred.get(cname.upper()) or []
+            if starred_list:
+                f_r["proven_cause"] = "FNO_CA_ADJUSTMENT"
+                auto_resolvable_count += 1
+                proven_items.append({
+                    "segment": "FNO", "symbol": cname, "cause": "FNO_CA_ADJUSTMENT", "resolvable": True,
+                    "detail": f"Apply {len(starred_list)} broker-marked (*) CA adjustment lot(s)", "variance": diff_val,
+                })
+            else:
+                try:
+                    _, exp_err = _plan_fno_action(db, user_id, "CLOSE_AT_EXPIRY", {
+                        "symbol": cname, "underlying": und,
+                        "broker_qty": f_r.get("broker_qty", 0),
+                        "broker_buy_val": f_r.get("broker_buy_val", 0),
+                        "broker_sell_val": f_r.get("broker_sell_val", 0),
+                        "expiry": f_r.get("expiry", ""),
+                        "instrument_type": f_r.get("instrument_type", ""),
+                        "strike": f_r.get("strike", 0),
+                    }, broker)
+                except Exception:
+                    exp_err = "skipped"
+                if not exp_err:
+                    f_r["proven_cause"] = "FNO_EXPIRY_CLOSE"
+                    auto_resolvable_count += 1
+                    proven_items.append({
+                        "segment": "FNO", "symbol": cname, "cause": "FNO_EXPIRY_CLOSE", "resolvable": True,
+                        "detail": "Add missing expiry settlement leg on expiry date", "variance": diff_val,
+                    })
+                else:
+                    f_r["proven_cause"] = "NEEDS_OLDER_TRADEBOOK"
+                    proven_items.append({
+                        "segment": "FNO", "symbol": cname, "cause": "NEEDS_OLDER_TRADEBOOK", "resolvable": False,
+                        "detail": str(f_r.get("diagnosis") or "Upload earlier F&O tradebook"), "variance": diff_val,
+                    })
+
+        prov_flags = _provisional_flags(db, user_id, from_date, to_date)
+        for r in equity_comparison:
+            fl = set()
+            for s in {str(r.get("symbol") or "").upper(), *[str(x).upper() for x in r.get("project_symbols") or []]}:
+                fl |= prov_flags.get(s, set())
+            if fl:
+                r["provisional_flags"] = sorted(fl)
+                r["diagnosis"] = f"{r.get('diagnosis', '')} " + "; ".join(sorted(fl))
+            r["row_key"] = _eq_row_key(r)
+            r["accept_eligible"] = _accept_eligible(r, "EQ")
+            if r.get("status") not in ("MATCHED", "MATCHED_WITH_TAX", "ACCEPTED"):
+                r["next_step"] = _next_step(r)
+        for r in fno_comparison:
+            r["row_key"] = _fno_row_key(r)
+            r["accept_eligible"] = _accept_eligible(r, "FNO")
+            if r.get("status") not in ("MATCHED", "ACCEPTED"):
+                r["next_step"] = _next_step(r)
+
+        active_batch_id = _get_latest_active_batch(db, user_id)
+        proven_summary = {
+            "total_discrepancies": len(proven_items),
+            "auto_resolvable_count": auto_resolvable_count,
+            "needs_review_count": len(proven_items) - auto_resolvable_count,
+            "items": proven_items,
+        }
+
         return {
             "status": "success",
             "date_range": date_range_str or f"{from_date} to {to_date}",
             "from_date": from_date,
             "to_date": to_date,
+            "parsed_period": parsed_period,
+            "period_overridden": period_overridden,
+            "evidence_summary": evidence.get("summary", {}),
+            "evidence_preview": evidence.get("preview", []),
+            "proven_summary": proven_summary,
+            "active_batch_id": active_batch_id,
             "broker": broker,
             "user_reminder": final_reminder,
             "coverage_health": coverage_health,
@@ -1461,6 +2102,10 @@ def reconcile_broker_pl(
                 "raw_ledger_count": len(raw_ledger_entries),
                 "matched_stocks_count": matched_count,
                 "discrepancy_stocks_count": discrepancy_count,
+                "broker_charges_added_back": round(broker_charges_added_back, 2),
+                "accepted_rows": acc_res["rows"],
+                "accepted_amount": round(acc_res["amount"], 2),
+                "unexplained_variance": round(variance - acc_res["amount"], 2),
             },
             "equity_comparison": equity_comparison,
             "fno_comparison": fno_comparison,
@@ -1631,1616 +2276,814 @@ def _ca_price_multiplier_for_buy(
         return 1.0
 
 
-def apply_pl_corrections(
-    user_id: int,
-    broker: str,
-    corrections: list[dict],
-    db: Optional[Session] = None
-) -> dict:
-    """
-    Applies user-confirmed 1-click P&L reconciliation corrections:
-    1. SYNC_BUY_PRICE: Updates buy price on BUY/TRANSFER_IN transaction(s) to match broker cost basis.
-    2. CREATE_MISSING_TRADE: Inserts missing BUY and/or SELL trades from broker statement.
-    3. MAP_ALIAS: Maps scrip name to canonical symbol and syncs ISIN.
-    4. IGNORE / SKIP: No action taken.
-    Recalculates FIFO holdings, P&L, and intraday immediately.
-    """
-    close_db = False
-    if db is None:
-        db = SessionLocal()
-        close_db = True
+# ═════════════════════════════════════════════════════════════════════════════
+# SAFE CORRECTIONS — replaces the previous apply_pl_corrections()
+#   • never edits price or quantity of imported trades
+#   • never invents dates: every new event needs a real date entered by the user
+#   • no LIKE '%symbol%' matching
+#   • validates everything first; if anything is invalid, nothing is written
+#   • one commit, then one rebuild
+# ═════════════════════════════════════════════════════════════════════════════
 
-    actions = []
-    errors = []
-    today = datetime.now().strftime("%Y-%m-%d")
+_EQ_EVENT_SOURCE = "PL_Reconciliation_UserEvent"
+_EQ_SYNTH_SQL = "('Sell_Reconciliation', 'Manual_Reconciliation', 'PL_Reconciliation_AutoAlign', 'PL_Reconciliation_UserEvent', 'PL_Reconciliation_Provisional')"
+_FNO_EXPIRY_SOURCE = "3way_recon_expiry_close"
+_FNO_SYNTH_SQL = "('3way_recon_auto_align', '3way_recon_expiry_close')"
+_MONTH_NUM = {"JAN": 1, "FEB": 2, "MAR": 3, "APR": 4, "MAY": 5, "JUN": 6, "JUL": 7, "AUG": 8, "SEP": 9, "OCT": 10, "NOV": 11, "DEC": 12}
+
+_DISABLED_ACTIONS = {
+    "SYNC_BUY_PRICE": "Repricing imported buys is disabled. Record the missing opening lot with its real date and cost.",
+    "SYNC_BUY_COST": "Repricing imported buys is disabled. Record the missing opening lot with its real date and cost.",
+    "CREATE_MISSING_TRADE": "Replaced by Add Opening Lot / Add Missing Sale, which need real dates.",
+    "CREATE_TRADE": "Replaced by Add Opening Lot / Add Missing Sale, which need real dates.",
+    "CALIBRATE_FNO_TRADE": "Changing imported F&O prices is disabled. Upload the missing trades or use Close at Expiry.",
+    "CREATE_MISSING_FNO_TRADE": "Creating both legs of an F&O trade is disabled. Upload the tradebook with the opening trade.",
+    "ADD_FNO_TRADE": "Creating both legs of an F&O trade is disabled. Upload the tradebook with the opening trade.",
+}
+
+
+def _num(v, default=0.0) -> float:
+    try:
+        x = float(v)
+        return default if x != x else x
+    except (TypeError, ValueError):
+        return default
+
+
+def _event_trade_id(prefix: str, *parts) -> str:
+    return f"{prefix}-{hashlib.md5('|'.join(str(p) for p in parts).encode()).hexdigest()[:20]}"
+
+
+def _resolve_eq_target(db, user_id: int, symbol: str, isin: str, project_symbols) -> tuple[str, str, set]:
+    """Symbol/ISIN the engine already uses for this scrip, so a new event joins the same FIFO queue."""
+    sym = str(symbol or "").strip().upper()
+    cands = {sym} | {str(s).strip().upper() for s in (project_symbols or []) if s}
+    res_isin = str(isin or "").strip().upper()
+    if not res_isin:
+        for sql in (
+            "SELECT isin FROM stock_master_mapping WHERE canonical_symbol = :sym AND isin IS NOT NULL AND isin != '' LIMIT 1",
+            "SELECT isin FROM user_stock_symbol_mapping WHERE user_id = :uid AND UPPER(symbol) = :sym AND isin IS NOT NULL AND isin != '' LIMIT 1",
+            "SELECT isin FROM nse_equity_master WHERE UPPER(symbol) = :sym AND isin IS NOT NULL AND isin != '' LIMIT 1",
+        ):
+            r = db.execute(text(sql), {"uid": user_id, "sym": sym}).first()
+            if r and r[0]:
+                res_isin = str(r[0]).strip().upper()
+                break
+    if res_isin:
+        for r in db.execute(text("SELECT symbol FROM user_stock_symbol_mapping WHERE user_id = :uid AND isin = :isin"), {"uid": user_id, "isin": res_isin}).fetchall():
+            if r[0]:
+                cands.add(str(r[0]).strip().upper())
+
+    row = db.execute(text(f"""
+        SELECT symbol, isin FROM transactions
+        WHERE user_id = :uid AND segment = 'EQ'
+          AND (UPPER(symbol) IN :raw_candidates OR (:isin != '' AND isin = :isin))
+        ORDER BY (COALESCE(source_file, '') IN {_EQ_SYNTH_SQL}) ASC, id DESC
+        LIMIT 1
+    """), {"uid": user_id, "raw_candidates": sorted(cands), "isin": res_isin}).first()
+    if row:
+        return str(row[0]), str(row[1] or res_isin or "").upper(), cands
+    return sym, res_isin, cands
+
+
+# IIFL prints a sold lot as at its sale date and an unsold lot as at period end (verified: GPIL, KOTAKBANK).
+IIFL_LOTS_SPLIT_ADJUSTED = True
+
+
+def _evidence_missing_lots(db, user_id: int, sym: str, isin: str, project_symbols,
+                           lots_pool: list[dict], opening_pool: list[dict],
+                           from_date: str, to_date: str) -> dict:
+    """
+    Broker-dated buy lots absent from the tradebook, converted to the units on the buy date.
+      • Sold-in-period lots: from the P&L lot rows (split cutoff = sale date).
+      • Opening Position lines: only the part not already accounted for by a sold lot with the
+        same buy date and printed rate (split cutoff = period end).
+    Nil-cost lots (bonus/demerger) and lots whose print basis cannot be determined are never inserted.
+    """
+    from_date = from_date or "1900-01-01"
+    to_date = to_date or "2099-12-31"
+    t_sym, t_isin, cands = _resolve_eq_target(db, user_id, sym, isin, project_symbols)
+
+    have = []
+    for r in db.execute(text("""
+        SELECT DISTINCT trade_date FROM transactions
+        WHERE user_id = :uid AND segment = 'EQ'
+          AND trade_type IN ('BUY', 'TRANSFER_IN', 'BONUS', 'DEMERGER_IN')
+          AND COALESCE(source_file, '') != 'PL_Reconciliation_Provisional'
+          AND (UPPER(symbol) IN :raw_candidates OR (:isin != '' AND isin = :isin))
+    """), {"uid": user_id, "raw_candidates": sorted(cands), "isin": t_isin}).fetchall():
+        try:
+            have.append(datetime.strptime(str(r[0])[:10], "%Y-%m-%d"))
+        except Exception:
+            pass
+
+    def _present(bd: str) -> bool:
+        try:
+            bdt = datetime.strptime(bd, "%Y-%m-%d")
+        except Exception:
+            return True
+        return any(abs((bdt - h).days) <= 3 for h in have)
+
+    candidates: list[tuple[dict, str]] = []          # (lot, split cutoff date)
+    sold_left: dict[int, float] = {}
+    sold_by_bd: dict[str, list[dict]] = defaultdict(list)
+
+    # 1. Lots sold in the period: printed as at their own sale date
+    for l in lots_pool or []:
+        sd, bd, rate = l.get("sell_date"), l.get("buy_date"), l.get("buy_rate")
+        qty = float(l.get("quantity") or 0.0)
+        if not sd or not bd or rate is None or qty <= 0 or not (from_date <= sd <= to_date) or bd > sd:
+            continue
+        candidates.append(({"date": bd, "qty": qty, "price": float(rate),
+                            "flag": l.get("buy_flag", ""), "source": "PNL_LOT"}, sd))
+        if bd < from_date:
+            sold_left[id(l)] = qty
+            sold_by_bd[bd].append(l)
+
+    # 2. Opening Position lines: keep only the unsold remainder, printed as at period end
+    for l in opening_pool or []:
+        bd, rate = l.get("buy_date"), l.get("buy_rate")
+        qty = float(l.get("quantity") or 0.0)
+        if not bd or rate is None or qty <= 0:
+            continue
+        rem = qty
+        for s in sold_by_bd.get(bd, []):
+            left = sold_left.get(id(s), 0.0)
+            if left <= 0.001 or rem <= 0.001:
+                continue
+            if abs(float(s["buy_rate"]) - float(rate)) <= max(0.01, 0.005 * abs(float(rate))):
+                take = min(left, rem)
+                sold_left[id(s)] = left - take
+                rem -= take
+        if rem > 0.001:
+            candidates.append(({"date": bd, "qty": round(rem, 6), "price": float(rate),
+                                "flag": l.get("buy_flag", ""), "source": "OPENING_LOT"}, to_date))
+
+    # A sold lot from the same buy date that no Opening line explained means the two are printed on
+    # different split bases; the leftover Opening line may already include those shares.
+    unexplained_bd = {bd for bd, ls in sold_by_bd.items() if any(sold_left.get(id(s), 0.0) > 0.001 for s in ls)}
+
+    auto, ca_lots, ambiguous = [], [], []
+    for item, cutoff in candidates:
+        if _present(item["date"]):
+            continue
+        if item["source"] == "OPENING_LOT" and item["date"] in unexplained_bd:
+            ambiguous.append({**item, "reason": "Opening line and a sold lot from the same buy date use different split bases"})
+            continue
+        if item["price"] <= 0.0:
+            ca_lots.append(item)
+            continue
+        mult = (_ca_price_multiplier_for_buy(db, user_id, t_sym.upper(), cands, item["date"], cutoff)
+                if IIFL_LOTS_SPLIT_ADJUSTED else 1.0)
+        if mult > 1.001:
+            q0 = item["qty"] / mult
+            if abs(q0 - round(q0)) > 0.01:
+                ambiguous.append({**item, "reason": f"quantity {item['qty']:g} is not divisible by split factor {mult:g}"})
+                continue
+            item = {**item, "qty": float(round(q0)), "price": round(item["price"] * mult, 4), "split_mult": mult}
+        auto.append(item)
+
+    auto.sort(key=lambda x: x["date"])
+    return {"symbol": t_sym, "isin": t_isin, "auto": auto, "ca_lots": ca_lots, "ambiguous": ambiguous}
+
+
+def _eq_insert_event(db, user_id, sym, isin, tdate, qty, price, ttype, broker, note) -> bool:
+    exists = db.execute(text("""
+        SELECT id FROM transactions
+        WHERE user_id = :uid AND symbol = :sym AND trade_date = :d AND trade_type = :tt
+          AND ABS(quantity - :q) < 0.0001 AND ABS(price - :p) < 0.0001 AND source_file = :src
+        LIMIT 1
+    """), {"uid": user_id, "sym": sym, "d": tdate, "tt": ttype, "q": qty, "p": price, "src": _EQ_EVENT_SOURCE}).first()
+    if exists:
+        return False
+    db.execute(text("""
+        INSERT INTO transactions
+        (user_id, symbol, company_name, exchange, isin, segment, trade_date, quantity, price,
+         trade_type, brokerage, tax_charges, broker, source_file, remarks, trade_id)
+        VALUES (:uid, :sym, :sym, 'NSE', :isin, 'EQ', :d, :q, :p,
+                :tt, 0, 0, :brk, :src, :rem, :tid)
+    """), {"uid": user_id, "sym": sym, "isin": isin, "d": tdate, "q": qty, "p": price, "tt": ttype, "brk": broker or "Manual", "src": _EQ_EVENT_SOURCE, "rem": note, "tid": _event_trade_id("RECON-E", user_id, sym, tdate, ttype, qty, price)})
+    return True
+
+
+def _fno_itype(v) -> str:
+    t = str(v or "").strip().upper()
+    if t in ("CE", "CALL"):
+        return "CE"
+    if t in ("PE", "PUT"):
+        return "PE"
+    return "FUT"
+
+
+def _fno_expiry_filter(raw) -> tuple[str | None, str | None]:
+    """Return (exact ISO expiry or None, 'YYYY-MM' prefix). Handles '2026-11-23', '23 Nov 2026', '26NOV'."""
+    s = str(raw or "").strip().upper()
+    m = re.match(r"^(\d{2})([A-Z]{3})$", s)
+    if m and m.group(2) in _MONTH_NUM:
+        return None, f"20{m.group(1)}-{_MONTH_NUM[m.group(2)]:02d}"
+    iso = to_iso_date(raw)
+    return (iso, iso[:7]) if iso else (None, None)
+
+
+def _plan_fno_action(db, user_id: int, act: str, corr: dict, default_broker: str):
+    und = str(corr.get("underlying") or "").strip().upper()
+    c_name = str(corr.get("symbol") or "").strip()
+    itype = _fno_itype(corr.get("instrument_type"))
+    strike = 0.0 if itype == "FUT" else _num(corr.get("strike"))
+    exp_iso, exp_month = _fno_expiry_filter(corr.get("expiry"))
+    if not und or not exp_month:
+        return None, "could not read the underlying or expiry from the broker row."
+
+    exp_sql = "expiry_date = :exp" if exp_iso else "expiry_date LIKE :exp_prefix"
+    params = {"uid": user_id, "und": und, "itype": itype, "strike": strike, "exp": exp_iso or "", "exp_prefix": f"{exp_month}%"}
+    where = (
+        f"user_id = :uid AND UPPER(underlying) = :und AND UPPER(instrument_type) = :itype "
+        f"AND ABS(COALESCE(strike_price, 0) - :strike) < 0.01 AND {exp_sql}"
+    )
+
+    if act == "REMOVE_SYNTHETIC_FNO_TRADE":
+        return {"kind": "FNO_REMOVE", "where": where, "params": params, "label": c_name}, None
+
+    rows = db.execute(text(f"""
+        SELECT id, trade_type, quantity, price, trade_date, expiry_date,
+               strike_price, broker, symbol, exchange
+        FROM fno_transactions
+        WHERE {where}
+          AND (source_file IS NULL OR source_file NOT IN {_FNO_SYNTH_SQL})
+        ORDER BY trade_date, id
+    """), params).fetchall()
+    if not rows:
+        return None, "no trades for this contract in the project. Upload the tradebook that contains the opening trade."
+
+    expiries = {str(r.expiry_date)[:10] for r in rows if r.expiry_date}
+    if not expiries:
+        return None, "missing expiry date on existing F&O trades for this contract."
+    if len(expiries) > 1:
+        return None, f"more than one expiry matches ({', '.join(sorted(expiries))}); the broker row is ambiguous."
+    exp_date = expiries.pop()
+
+    if any(str(r.trade_date)[:10] == exp_date and _num(r.price) == 0 for r in rows):
+        return None, (
+            "the expiry/settlement leg is already present; the opening trade is missing. "
+            "Upload the earlier tradebook."
+        )
+
+    buys = sum(_num(r.quantity) for r in rows if r.trade_type == "BUY")
+    sells = sum(_num(r.quantity) for r in rows if r.trade_type == "SELL")
+    net = round(buys - sells, 4)
+    if abs(net) < 0.01:
+        return None, (
+            "already closed in the project. The difference lies in prices or in trades "
+            "outside the uploaded files; it is not a missing expiry leg."
+        )
+    if (net < 0 and buys > 0.01) or (net > 0 and sells > 0.01):
+        return None, "partly closed in the project. Upload the missing trades instead of adding an expiry leg."
+
+    b_qty = _num(corr.get("broker_qty"))
+    if abs(b_qty - abs(net)) > 0.01:
+        return None, f"project open quantity {abs(net):g} differs from broker quantity {b_qty:g}."
+
+    open_val = sum(_num(r.quantity) * _num(r.price) for r in rows)
+    broker_open_val = _num(corr.get("broker_sell_val")) if net < 0 else _num(corr.get("broker_buy_val"))
+    if abs(open_val - broker_open_val) > max(1.0, 0.005 * abs(broker_open_val)):
+        return None, (
+            f"opening value in project (₹{open_val:,.2f}) differs from broker (₹{broker_open_val:,.2f}). "
+            f"Check the opening trades first."
+        )
+
+    close_val = _num(corr.get("broker_buy_val")) if net < 0 else _num(corr.get("broker_sell_val"))
+    ref = rows[0]
+    return {
+        "kind": "FNO_CLOSE",
+        "label": c_name,
+        "und": und,
+        "itype": itype,
+        "strike": float(ref.strike_price or 0.0),
+        "expiry": exp_date,
+        "trade_type": "BUY" if net < 0 else "SELL",
+        "qty": abs(net),
+        "price": round(close_val / b_qty, 4) if b_qty > 0 else 0.0,
+        "symbol": ref.symbol,
+        "exchange": ref.exchange or "NSE",
+        "broker": ref.broker or default_broker,
+    }, None
+
+
+def _apply_pl_corrections_impl(user_id: int, broker: str, corrections: list[dict], db: Session) -> dict:
+    errors: list[str] = []
+    ops: list[dict] = []
 
     try:
-        for corr in corrections:
-            action_type = str(corr.get("action", "")).strip().upper()
-            symbol = str(corr.get("symbol", "")).strip().upper()
-            isin = str(corr.get("isin", "")).strip().upper()
-            target_price = float(corr.get("target_price", corr.get("price", 0.0)) or 0.0)
-            quantity = float(corr.get("quantity", corr.get("qty", 0.0)) or 0.0)
-            trade_date = str(corr.get("trade_date", corr.get("date", "")) or "").strip()
+        # ── Pass 1: validate everything, write nothing ───────────────────────
+        for corr in corrections or []:
+            act = str(corr.get("action", "")).strip().upper()
+            label = str(corr.get("symbol", "")).strip()
 
-            if action_type in ("IGNORE", "SKIP", "KEEP_AS_IS"):
-                actions.append({
-                    "symbol": symbol,
-                    "action_type": "IGNORED",
-                    "result": "NO_CHANGE",
-                    "message": f"Kept {symbol} as is without changes."
-                })
+            if act in ("", "IGNORE", "SKIP", "KEEP_AS_IS"):
+                continue
+            if act in _DISABLED_ACTIONS:
+                errors.append(f"{label}: {_DISABLED_ACTIONS[act]}")
+                continue
+            if not label:
+                errors.append("A correction without a symbol was skipped.")
                 continue
 
-            if not symbol:
+            fdate = to_iso_date(corr.get("from_date")) or ""
+            tdate = to_iso_date(corr.get("to_date")) or ""
+
+            if act in ("ADD_OPENING_LOT", "ADD_MISSING_SALE", "ADD_OPENING_LOT_AND_SALE"):
+                need_buy = act in ("ADD_OPENING_LOT", "ADD_OPENING_LOT_AND_SALE")
+                need_sell = act in ("ADD_MISSING_SALE", "ADD_OPENING_LOT_AND_SALE")
+                qty = _num(corr.get("quantity"))
+                bdate = to_iso_date(corr.get("buy_date")) if need_buy else None
+                sdate = to_iso_date(corr.get("sell_date")) if need_sell else None
+                bprice, sprice = _num(corr.get("buy_price")), _num(corr.get("sell_price"))
+
+                problems = []
+                if qty <= 0:
+                    problems.append("quantity must be greater than 0")
+                if need_buy and not bdate:
+                    problems.append("enter the real buy date")
+                if need_buy and bprice < 0:
+                    problems.append("buy price cannot be negative")
+                if need_sell and not sdate:
+                    problems.append("enter the real sale date")
+                if need_sell and sprice <= 0:
+                    problems.append("sale price must be greater than 0")
+                if bdate and sdate and bdate > sdate:
+                    problems.append("buy date is after the sale date")
+                if bdate and tdate and bdate > tdate:
+                    problems.append(f"buy date {bdate} is after the statement end {tdate}")
+                if sdate and fdate and tdate and not (fdate <= sdate <= tdate):
+                    problems.append(f"sale date {sdate} is outside the statement period {fdate} to {tdate}")
+                if problems:
+                    errors.append(f"{label}: " + "; ".join(problems))
+                    continue
+
+                t_sym, t_isin, _ = _resolve_eq_target(db, user_id, label, corr.get("isin", ""), corr.get("project_symbols"))
+                ops.append({"kind": "EQ_EVENT", "label": label, "symbol": t_sym, "isin": t_isin, "qty": qty, "buy": (bdate, bprice) if need_buy else None, "sell": (sdate, sprice) if need_sell else None})
                 continue
 
-            from_date = str(corr.get("from_date", "")).strip()
-            to_date = str(corr.get("to_date", "")).strip()
+            if act == "REMOVE_SYNTHETIC_EQ_TRADE":
+                _, t_isin, cands = _resolve_eq_target(db, user_id, label, corr.get("isin", ""), corr.get("project_symbols"))
+                ops.append({"kind": "EQ_REMOVE", "label": label, "cands": sorted(cands), "isin": t_isin, "fdate": fdate, "tdate": tdate})
+                continue
 
-            # ── F&O 1-Click Auto-Align & Price Calibration Corrections ────────
-            if action_type in ("CREATE_MISSING_FNO_TRADE", "CALIBRATE_FNO_TRADE", "ADD_FNO_TRADE", "REMOVE_SYNTHETIC_FNO_TRADE"):
-                c_name = symbol
-                c_und = str(corr.get("underlying", "")).strip().upper()
-                if not c_und:
-                    from backend.parsers.fivepaisa_pl_report import _parse_contract
-                    p_info = _parse_contract(c_name)
-                    c_und = p_info.get("symbol", c_name)
+            if act in ("MAP_ALIAS", "MAP_SYMBOL"):
+                raw = str(corr.get("raw_symbol", "")).strip().upper()
+                canon = str(corr.get("canonical_symbol", label)).strip().upper()
+                if not raw or not canon or raw == canon:
+                    errors.append(f"{label}: alias needs a raw symbol different from the canonical symbol.")
+                    continue
+                ops.append({"kind": "MAP_ALIAS", "label": label, "raw": raw, "canon": canon, "isin": str(corr.get("isin", "")).strip().upper()})
+                continue
 
-                c_qty = float(corr.get("quantity") or corr.get("broker_qty") or 0.0)
-                b_buy = float(corr.get("buy_val") or corr.get("broker_buy_val") or 0.0)
-                b_sell = float(corr.get("sell_val") or corr.get("broker_sell_val") or 0.0)
-                b_pnl = float(corr.get("b_pnl") or corr.get("broker_pnl") or 0.0)
-                diff = float(corr.get("diff", 0.0) or 0.0)
-                c_exp = str(corr.get("expiry", "")).strip()
-                c_itype = str(corr.get("instrument_type", "")).strip().upper()
-                c_strike = float(corr.get("strike", 0.0) or 0.0)
-                if not c_itype or (c_strike == 0 and ("CE" in c_name.upper() or "PE" in c_name.upper())):
-                    from backend.parsers.fivepaisa_pl_report import _parse_contract
-                    p_info = _parse_contract(c_name)
-                    if not c_itype and p_info.get("instrument_type"):
-                        c_itype = p_info["instrument_type"]
-                    if c_strike == 0 and p_info.get("strike"):
-                        c_strike = float(p_info["strike"])
-
-                exp_date_str = ""
-                if re.match(r"^\d{4}-\d{2}-\d{2}", c_exp):
-                    exp_date_str = c_exp[:10]
+            if act in ("CLOSE_AT_EXPIRY", "REMOVE_SYNTHETIC_FNO_TRADE"):
+                op, err = _plan_fno_action(db, user_id, act, corr, broker)
+                if err:
+                    errors.append(f"{label}: {err}")
                 else:
-                    for exp_fmt in ("%d %b %Y", "%d %b %y", "%d %B %Y", "%d-%b-%Y", "%d-%b-%y", "%d-%B-%Y", "%d/%m/%Y", "%d-%m-%Y"):
-                        try:
-                            exp_date_str = datetime.strptime(" ".join(c_exp.split()), exp_fmt).strftime("%Y-%m-%d")
-                            break
-                        except Exception:
-                            pass
-                if not exp_date_str:
-                    m_exp = re.search(r"(\d{2})([A-Z]{3})", c_exp.upper())
-                    if m_exp:
-                        yr = 2000 + int(m_exp.group(1))
-                        m_str = m_exp.group(2)
-                        m_num = {"JAN": 1, "FEB": 2, "MAR": 3, "APR": 4, "MAY": 5, "JUN": 6, "JUL": 7, "AUG": 8, "SEP": 9, "OCT": 10, "NOV": 11, "DEC": 12}.get(m_str, 4)
-                        import calendar
-                        cal = calendar.monthcalendar(yr, m_num)
-                        thursdays = [week[calendar.THURSDAY] for week in cal if week[calendar.THURSDAY] != 0]
-                        last_thursday = thursdays[-1] if thursdays else 28
-                        exp_date_str = f"{yr:04d}-{m_num:02d}-{last_thursday:02d}"
-                    else:
-                        exp_date_str = to_date or "2026-08-31"
-
-                # Step 1: Idempotency cleanup: Always remove previous synthetic auto-align trades for this contract
-                clean_cname = re.sub(r"[^A-Z0-9.]", "", c_name.upper())
-
-                is_option = c_itype in ("CE", "PE", "CALL", "PUT")
-                if is_option and c_strike > 0:
-                    strike_filter = "AND ABS(strike_price - :strike) < 0.1"
-                else:
-                    strike_filter = "AND (instrument_type = 'FUT' OR strike_price = 0 OR strike_price IS NULL)"
-
-                db.execute(text(f"""
-                    DELETE FROM fno_transactions
-                    WHERE user_id = :uid
-                      AND (
-                          UPPER(symbol) = :sym
-                          OR REPLACE(REPLACE(UPPER(symbol), ' ', ''), '-', '') = :clean_sym
-                          OR (UPPER(underlying) = :und AND instrument_type = :itype AND (expiry_date = :exp OR expiry_date LIKE :exp_prefix) {strike_filter})
-                      )
-                      AND source_file = '3way_recon_auto_align'
-                """), {
-                    "uid": user_id,
-                    "sym": c_name.upper(),
-                    "clean_sym": clean_cname,
-                    "und": c_und.upper(),
-                    "exp": exp_date_str,
-                    "exp_prefix": exp_date_str[:7] + "%",
-                    "itype": c_itype or "FUT",
-                    "strike": c_strike,
-                })
-                db.commit()
-
-                if action_type == "REMOVE_SYNTHETIC_FNO_TRADE":
-                    actions.append({
-                        "symbol": c_name,
-                        "action_type": "REMOVE_SYNTHETIC_FNO_TRADE",
-                        "result": "REMOVED",
-                        "message": f"Removed duplicate reconciliation adjustment for {c_name}."
-                    })
-                    continue
-
-                # Step 2: Check if real existing trades exist for this contract in fno_transactions
-                existing_real_txns = db.execute(text(f"""
-                    SELECT id, trade_type, quantity, price, trade_date, expiry_date, underlying, instrument_type, strike_price, broker
-                    FROM fno_transactions
-                    WHERE user_id = :uid
-                      AND (
-                          UPPER(symbol) = :sym
-                          OR REPLACE(REPLACE(UPPER(symbol), ' ', ''), '-', '') = :clean_sym
-                          OR (UPPER(underlying) = :und AND instrument_type = :itype AND (expiry_date = :exp OR expiry_date LIKE :exp_prefix) {strike_filter})
-                      )
-                      AND (source_file IS NULL OR source_file != '3way_recon_auto_align')
-                    ORDER BY id ASC
-                """), {
-                    "uid": user_id,
-                    "sym": c_name.upper(),
-                    "clean_sym": clean_cname,
-                    "und": c_und.upper(),
-                    "exp": exp_date_str,
-                    "exp_prefix": exp_date_str[:7] + "%",
-                    "itype": c_itype or "FUT",
-                    "strike": c_strike,
-                }).fetchall()
-
-                # If existing trades exist in tradebook, align contract metadata perfectly to them
-                if existing_real_txns:
-                    ref_txn = existing_real_txns[0]
-                    if ref_txn.expiry_date:
-                        exp_date_str = str(ref_txn.expiry_date)[:10]
-                    if ref_txn.underlying:
-                        c_und = str(ref_txn.underlying).upper()
-                    if ref_txn.instrument_type:
-                        c_itype = str(ref_txn.instrument_type).upper()
-                    if ref_txn.strike_price is not None and float(ref_txn.strike_price or 0) > 0:
-                        c_strike = float(ref_txn.strike_price)
-                    if ref_txn.broker:
-                        broker = str(ref_txn.broker)
-
-                real_buy_qty = sum(float(t.quantity or 0) for t in existing_real_txns if t.trade_type == 'BUY')
-                real_sell_qty = sum(float(t.quantity or 0) for t in existing_real_txns if t.trade_type == 'SELL')
-
-                # Case 1: Contract is ALREADY FULLY CLOSED in tradebook (both BUY and SELL legs exist with equal qty, e.g. CANBK)
-                if abs(real_buy_qty - real_sell_qty) < 0.01 and real_buy_qty > 0 and (action_type == "CALIBRATE_FNO_TRADE" or abs(diff) > 0.01):
-                    eff_qty = real_sell_qty
-                    real_sell_val = sum(float(t.quantity or 0) * float(t.price or 0) for t in existing_real_txns if t.trade_type == 'SELL')
-                    real_buy_val = sum(float(t.quantity or 0) * float(t.price or 0) for t in existing_real_txns if t.trade_type == 'BUY')
-                    existing_pnl = real_sell_val - real_buy_val
-                    delta_pnl = b_pnl - existing_pnl
-                    price_delta = round(delta_pnl / eff_qty, 4) if eff_qty > 0 else 0.0
-
-                    sell_txns = [t for t in existing_real_txns if t.trade_type == "SELL"]
-                    if sell_txns and abs(price_delta) > 0.0001:
-                        for stxn in sell_txns:
-                            new_price = round(float(stxn.price or 0.0) + price_delta, 4)
-                            db.execute(text("UPDATE fno_transactions SET price = :np WHERE id = :tid"), {"np": new_price, "tid": stxn.id})
-                        db.commit()
-                        actions.append({
-                            "symbol": c_name,
-                            "action_type": "CALIBRATE_FNO_TRADE",
-                            "result": "CALIBRATED",
-                            "message": f"Calibrated {c_name} sell price by {price_delta:+,.2f}/share (P&L adjusted to match broker statement: ₹{b_pnl:,.2f})."
-                        })
-                        continue
-                    else:
-                        buy_txns = [t for t in existing_real_txns if t.trade_type == "BUY"]
-                        if buy_txns and abs(price_delta) > 0.0001:
-                            for btxn in buy_txns:
-                                new_price = round(float(btxn.price or 0.0) - price_delta, 4)
-                                db.execute(text("UPDATE fno_transactions SET price = :np WHERE id = :tid"), {"np": new_price, "tid": btxn.id})
-                            db.commit()
-                            actions.append({
-                                "symbol": c_name,
-                                "action_type": "CALIBRATE_FNO_TRADE",
-                                "result": "CALIBRATED",
-                                "message": f"Calibrated {c_name} buy price by {-price_delta:+,.2f}/share (P&L adjusted to match broker statement: ₹{b_pnl:,.2f})."
-                            })
-                            continue
-
-                # Case 2: Only SELL leg exists (e.g. 750 sold, 0 bought - expired options like BSE26JUN4200PE)
-                # Create ONLY the missing closing BUY leg so FIFO can pair with the existing SELL and close the position!
-                if real_sell_qty > (real_buy_qty + 0.01):
-                    missing_buy_qty = round(real_sell_qty - real_buy_qty, 4)
-                    real_sell_val = sum(float(t.quantity or 0) * float(t.price or 0) for t in existing_real_txns if t.trade_type == 'SELL')
-                    # P&L = sell_val - buy_val  =>  buy_val = sell_val - b_pnl
-                    target_buy_val = max(0.0, real_sell_val - b_pnl)
-                    unit_buy_price = round(target_buy_val / missing_buy_qty, 4) if missing_buy_qty > 0 else 0.0
-
-                    import time
-                    ts_now = int(time.time())
-                    close_dt = exp_date_str or to_date or "2026-08-31"
-
-                    db.execute(text("""
-                        INSERT INTO fno_transactions
-                        (user_id, symbol, underlying, exchange, instrument_type,
-                         expiry_date, strike_price, trade_date, trade_type,
-                         quantity, price, brokerage, tax_charges, broker,
-                         source_file, remarks, trade_id)
-                        VALUES
-                        (:uid, :sym, :und, 'NSE', :itype,
-                         :exp, :strike, :tdate, 'BUY',
-                         :qty, :price, 0, 0, :broker,
-                         '3way_recon_auto_align', 'Reconciliation Auto-Align Expiry BUY', :tid)
-                    """), {
-                        "uid": user_id, "sym": c_name, "und": c_und, "itype": c_itype or "FUT",
-                        "exp": exp_date_str, "strike": c_strike, "tdate": close_dt,
-                        "qty": missing_buy_qty, "price": unit_buy_price, "broker": broker or "Zerodha",
-                        "tid": f"RECON_B_{user_id}_{__import__('hashlib').md5(c_name.encode()).hexdigest()[:12]}_{ts_now}"[:48]
-                    })
-                    db.commit()
-
-                    actions.append({
-                        "symbol": c_name,
-                        "action_type": "CREATE_MISSING_FNO_TRADE",
-                        "result": "CREATED",
-                        "message": f"Auto-created closing BUY for {missing_buy_qty:g} {c_name} @ ₹{unit_buy_price:,.2f} on {close_dt} to pair with existing SELL (Realized P&L: ₹{b_pnl:,.2f})."
-                    })
-                    continue
-
-                # Case 3: Only BUY leg exists (e.g. 750 bought, 0 sold - bought options that expired worthless)
-                # Create ONLY the missing closing SELL leg so FIFO can pair with the existing BUY and close the position!
-                if real_buy_qty > (real_sell_qty + 0.01):
-                    missing_sell_qty = round(real_buy_qty - real_sell_qty, 4)
-                    real_buy_val = sum(float(t.quantity or 0) * float(t.price or 0) for t in existing_real_txns if t.trade_type == 'BUY')
-                    # P&L = sell_val - buy_val  =>  sell_val = real_buy_val + b_pnl
-                    target_sell_val = max(0.0, real_buy_val + b_pnl)
-                    unit_sell_price = round(target_sell_val / missing_sell_qty, 4) if missing_sell_qty > 0 else 0.0
-
-                    import time
-                    ts_now = int(time.time())
-                    close_dt = exp_date_str or to_date or "2026-08-31"
-
-                    db.execute(text("""
-                        INSERT INTO fno_transactions
-                        (user_id, symbol, underlying, exchange, instrument_type,
-                         expiry_date, strike_price, trade_date, trade_type,
-                         quantity, price, brokerage, tax_charges, broker,
-                         source_file, remarks, trade_id)
-                        VALUES
-                        (:uid, :sym, :und, 'NSE', :itype,
-                         :exp, :strike, :tdate, 'SELL',
-                         :qty, :price, 0, 0, :broker,
-                         '3way_recon_auto_align', 'Reconciliation Auto-Align Expiry SELL', :tid)
-                    """), {
-                        "uid": user_id, "sym": c_name, "und": c_und, "itype": c_itype or "FUT",
-                        "exp": exp_date_str, "strike": c_strike, "tdate": close_dt,
-                        "qty": missing_sell_qty, "price": unit_sell_price, "broker": broker or "Zerodha",
-                        "tid": f"RECON_S_{user_id}_{__import__('hashlib').md5(c_name.encode()).hexdigest()[:12]}_{ts_now}"[:48]
-                    })
-                    db.commit()
-
-                    actions.append({
-                        "symbol": c_name,
-                        "action_type": "CREATE_MISSING_FNO_TRADE",
-                        "result": "CREATED",
-                        "message": f"Auto-created closing SELL for {missing_sell_qty:g} {c_name} @ ₹{unit_sell_price:,.2f} on {close_dt} to pair with existing BUY (Realized P&L: ₹{b_pnl:,.2f})."
-                    })
-                    continue
-
-                # Case 4: Neither leg exists in tradebook (completely missing trade) -> Create BOTH BUY and SELL!
-                if c_qty <= 0 and abs(b_pnl) > 0:
-                    c_qty = 1.0
-                buy_price = round(b_buy / c_qty, 4) if (c_qty > 0 and b_buy > 0) else 0.0
-                sell_price = round(b_sell / c_qty, 4) if (c_qty > 0 and b_sell > 0) else 0.0
-
-                from_date_str = str(corr.get("from_date") or "").strip()
-                to_date_str = str(corr.get("to_date") or "").strip()
-                open_dt = str(corr.get("trade_date") or from_date_str or "2026-04-01").strip()
-                close_dt = str(corr.get("close_date") or to_date_str or "2026-08-31").strip()
-
-                if exp_date_str and close_dt > exp_date_str:
-                    close_dt = exp_date_str
-                if open_dt > close_dt:
-                    open_dt = close_dt
-
-                if buy_price == 0.0 and sell_price == 0.0 and c_qty > 0:
-                    if b_pnl >= 0:
-                        buy_price = 100.0
-                        sell_price = round(buy_price + (b_pnl / c_qty), 4)
-                    else:
-                        sell_price = 100.0
-                        buy_price = round(sell_price + (abs(b_pnl) / c_qty), 4)
-
-                import time
-                ts_now = int(time.time())
-
-                db.execute(text("""
-                    INSERT INTO fno_transactions
-                    (user_id, symbol, underlying, exchange, instrument_type,
-                     expiry_date, strike_price, trade_date, trade_type,
-                     quantity, price, brokerage, tax_charges, broker,
-                     source_file, remarks, trade_id)
-                    VALUES
-                    (:uid, :sym, :und, 'NSE', :itype,
-                     :exp, :strike, :tdate, 'BUY',
-                     :qty, :price, 0, 0, :broker,
-                     '3way_recon_auto_align', 'Reconciliation Auto-Align BUY', :tid)
-                """), {
-                    "uid": user_id, "sym": c_name, "und": c_und, "itype": c_itype or "FUT",
-                    "exp": exp_date_str, "strike": c_strike, "tdate": open_dt,
-                    "qty": c_qty, "price": buy_price, "broker": broker or "Zerodha",
-                    "tid": f"RECON_B_{user_id}_{__import__('hashlib').md5(c_name.encode()).hexdigest()[:12]}_{ts_now}"[:48]
-                })
-
-                db.execute(text("""
-                    INSERT INTO fno_transactions
-                    (user_id, symbol, underlying, exchange, instrument_type,
-                     expiry_date, strike_price, trade_date, trade_type,
-                     quantity, price, brokerage, tax_charges, broker,
-                     source_file, remarks, trade_id)
-                    VALUES
-                    (:uid, :sym, :und, 'NSE', :itype,
-                     :exp, :strike, :tdate, 'SELL',
-                     :qty, :price, 0, 0, :broker,
-                     '3way_recon_auto_align', 'Reconciliation Auto-Align SELL', :tid)
-                """), {
-                    "uid": user_id, "sym": c_name, "und": c_und, "itype": c_itype or "FUT",
-                    "exp": exp_date_str, "strike": c_strike, "tdate": close_dt,
-                    "qty": c_qty, "price": sell_price, "broker": broker or "Zerodha",
-                    "tid": f"RECON_S_{user_id}_{__import__('hashlib').md5(c_name.encode()).hexdigest()[:12]}_{ts_now}"[:48]
-                })
-                db.commit()
-
-                actions.append({
-                    "symbol": c_name,
-                    "action_type": "CREATE_MISSING_FNO_TRADE",
-                    "result": "CREATED",
-                    "message": f"Auto-created {c_name} BUY @ ₹{buy_price:,.2f} & SELL @ ₹{sell_price:,.2f} (Qty: {c_qty:g}, Realized P&L: ₹{b_pnl:,.2f})."
-                })
+                    ops.append(op)
                 continue
 
-            # 1. Resolve canonical ISIN and all raw symbol variations
-            resolved_isin = isin
-            if not resolved_isin:
-                row_m = db.execute(
-                    text("SELECT isin FROM stock_master_mapping WHERE canonical_symbol = :sym LIMIT 1"),
-                    {"sym": symbol}
-                ).first()
-                if row_m and row_m[0]:
-                    resolved_isin = str(row_m[0]).strip().upper()
+            errors.append(f"{label}: unknown action '{act}'.")
 
-            if not resolved_isin:
-                row_u = db.execute(
-                    text("SELECT isin FROM user_stock_symbol_mapping WHERE user_id = :uid AND UPPER(symbol) = :sym LIMIT 1"),
-                    {"uid": user_id, "sym": symbol}
-                ).first()
-                if row_u and row_u[0]:
-                    resolved_isin = str(row_u[0]).strip().upper()
+        if errors:
+            return {"status": "error", "message": f"No changes were made. Fix {len(errors)} issue(s) and apply again.", "actions_taken": [], "errors": errors}
+        if not ops:
+            return {"status": "success", "message": "Nothing to apply.", "actions_taken": [], "errors": []}
 
-            if not resolved_isin:
-                row_nem = db.execute(
-                    text("SELECT isin FROM nse_equity_master WHERE UPPER(symbol) = :sym AND isin IS NOT NULL AND isin != '' LIMIT 1"),
-                    {"sym": symbol}
-                ).first()
-                if row_nem and row_nem[0]:
-                    resolved_isin = str(row_nem[0]).strip().upper()
+        # ── Pass 2: write, single commit ─────────────────────────────────────
+        actions: list[dict] = []
+        eq_changed = fno_changed = False
 
-            if not resolved_isin:
-                row_smc = db.execute(
-                    text("SELECT isin FROM scrip_master_cache WHERE (UPPER(symbol_root) = :sym OR UPPER(name) = :sym) AND exch = 'N' AND exch_type = 'C' AND isin IS NOT NULL AND isin != '' LIMIT 1"),
-                    {"sym": symbol}
-                ).first()
-                if row_smc and row_smc[0]:
-                    resolved_isin = str(row_smc[0]).strip().upper()
+        for op in ops:
+            k = op["kind"]
+            if k == "EQ_EVENT":
+                msgs = []
+                if op["buy"]:
+                    d, p = op["buy"]
+                    if _eq_insert_event(db, user_id, op["symbol"], op["isin"], d, op["qty"], p, "BUY", broker, "Opening lot recorded in P&L reconciliation (user-confirmed)"):
+                        msgs.append(f"BUY {op['qty']:g} @ ₹{p:,.4f} on {d}")
+                if op["sell"]:
+                    d, p = op["sell"]
+                    if _eq_insert_event(db, user_id, op["symbol"], op["isin"], d, op["qty"], p, "SELL", broker, "Missing sale recorded in P&L reconciliation (user-confirmed)"):
+                        msgs.append(f"SELL {op['qty']:g} @ ₹{p:,.4f} on {d}")
+                eq_changed = eq_changed or bool(msgs)
+                actions.append({"symbol": op["label"], "action_type": "EQ_EVENT", "result": "CREATED" if msgs else "NO_CHANGE", "message": (f"Recorded for {op['symbol']}: " + " & ".join(msgs)) if msgs else "Identical event already recorded; nothing added."})
 
-            raw_candidates = set([symbol])
-            if resolved_isin:
-                rows_um = db.execute(
-                    text("SELECT symbol FROM user_stock_symbol_mapping WHERE isin = :isin"),
-                    {"isin": resolved_isin}
-                ).fetchall()
-                for rum in rows_um:
-                    if rum[0]:
-                        raw_candidates.add(str(rum[0]).strip().upper())
-
-                rows_smm = db.execute(
-                    text("SELECT standard_name, user_custom_name FROM stock_master_mapping WHERE isin = :isin"),
-                    {"isin": resolved_isin}
-                ).fetchall()
-                for rsmm in rows_smm:
-                    for col_v in rsmm:
-                        if col_v:
-                            raw_candidates.add(str(col_v).strip().upper())
-
-                rows_nem_names = db.execute(
-                    text("SELECT symbol, company_name FROM nse_equity_master WHERE isin = :isin"),
-                    {"isin": resolved_isin}
-                ).fetchall()
-                for rnem in rows_nem_names:
-                    for col_v in rnem:
-                        if col_v:
-                            raw_candidates.add(str(col_v).strip().upper())
-
-            rows_sn = db.execute(
-                text("SELECT raw_symbol FROM symbol_normalisation WHERE canonical_symbol = :sym"),
-                {"sym": symbol}
-            ).fetchall()
-            for rsn in rows_sn:
-                if rsn[0]:
-                    raw_candidates.add(str(rsn[0]).strip().upper())
-
-            # Also normalize candidates without 'LTD', 'LIMITED', 'PASSENGE', etc.
-            extra_raw = set()
-            for rc in raw_candidates:
-                cleaned = re.sub(r"\b(LTD|LIMITED|PVT|CORP|CORPORATION|PASSENGE|PASSENGER)\b", "", rc, flags=re.I).strip()
-                if cleaned:
-                    extra_raw.add(cleaned)
-            raw_candidates.update(extra_raw)
-
-            # Query transactions for this stock across all aliases and ISIN (including corporate actions)
-            clean_root = _normalize_scrip_name(symbol)
-            like_pattern = f"%{clean_root}%" if len(clean_root) >= 3 else f"%{symbol}%"
-
-            from_date = str(corr.get("from_date", "")).strip()
-            to_date = str(corr.get("to_date", "")).strip()
-            if not from_date and trade_date:
-                from_date = trade_date
-
-            final_isin = isin or resolved_isin or ""
-            effective_b_date = trade_date or from_date or "2025-04-01"
-
-            if action_type == "REMOVE_SYNTHETIC_EQ_TRADE":
-                from sqlalchemy import bindparam
-                del_stmt = text("""
+            elif k == "EQ_REMOVE":
+                res = db.execute(text(f"""
                     DELETE FROM transactions
-                    WHERE user_id = :uid
-                      AND source_file IN ('Sell_Reconciliation', 'Manual_Reconciliation', 'PL_Reconciliation_AutoAlign')
-                      AND (
-                          UPPER(symbol) = :sym
-                          OR UPPER(symbol) IN :raw_candidates
-                          OR (isin = :isin AND isin IS NOT NULL AND isin != '')
-                      )
+                    WHERE user_id = :uid AND source_file IN {_EQ_SYNTH_SQL}
+                      AND (UPPER(symbol) IN :raw_candidates OR (:isin != '' AND isin = :isin))
                       AND (:fdate = '' OR trade_date >= :fdate)
                       AND (:tdate = '' OR trade_date <= :tdate)
-                """).bindparams(bindparam("raw_candidates", expanding=True))
-                del_res = db.execute(
-                    del_stmt,
-                    {
-                        "uid": user_id,
-                        "sym": symbol,
-                        "raw_candidates": sorted(raw_candidates) or [symbol],
-                        "isin": final_isin,
-                        "fdate": from_date,
-                        "tdate": to_date,
-                    }
-                )
-                db.commit()
-                deleted_cnt = int(del_res.rowcount or 0)
-                actions.append({
-                    "symbol": symbol,
-                    "action_type": "REMOVE_SYNTHETIC_EQ_TRADE",
-                    "result": "UPDATED" if deleted_cnt > 0 else "NO_CHANGE",
-                    "message": (
-                        f"Removed {deleted_cnt} synthetic reconciliation transaction(s) for {symbol}."
-                        if deleted_cnt > 0
-                        else f"No synthetic reconciliation transactions found for {symbol} in period."
-                    ),
-                })
-                continue
+                """), {"uid": user_id, "raw_candidates": op["cands"], "isin": op["isin"], "fdate": op["fdate"], "tdate": op["tdate"]})
+                n = int(res.rowcount or 0)
+                eq_changed = eq_changed or n > 0
+                actions.append({"symbol": op["label"], "action_type": "REMOVE_SYNTHETIC_EQ_TRADE", "result": "REMOVED" if n else "NO_CHANGE", "message": f"Removed {n} reconciliation-created row(s)."})
 
-            if action_type in ("SYNC_BUY_PRICE", "SYNC_BUY_COST"):
-                b_buy_check = float(corr.get("buy_val", corr.get("b_buy", corr.get("broker_buy_val", 0.0))) or 0.0)
-                if target_price < 0 or (target_price == 0 and b_buy_check > 0.01):
-                    errors.append(f"{symbol}: Target buy price must be greater than 0.")
+            elif k == "MAP_ALIAS":
+                db.execute(text("""
+                    INSERT INTO symbol_normalisation (raw_symbol, canonical_symbol, last_used)
+                    VALUES (:raw, :canon, NOW())
+                    ON DUPLICATE KEY UPDATE canonical_symbol = :canon, last_used = NOW()
+                """), {"raw": op["raw"], "canon": op["canon"]})
+                if op["isin"]:
+                    db.execute(text("""
+                        INSERT INTO user_stock_symbol_mapping (user_id, isin, broker, symbol)
+                        VALUES (:uid, :isin, :broker, :sym)
+                        ON DUPLICATE KEY UPDATE isin = :isin, updated_at = NOW()
+                    """), {"uid": user_id, "isin": op["isin"], "broker": broker, "sym": op["raw"]})
+                eq_changed = True
+                actions.append({"symbol": op["label"], "action_type": "MAP_ALIAS", "result": "MAPPED", "message": f"Mapped '{op['raw']}' → '{op['canon']}'."})
+
+            elif k == "FNO_CLOSE":
+                exists = db.execute(text("""
+                    SELECT id FROM fno_transactions
+                    WHERE user_id = :uid AND UPPER(underlying) = :und AND UPPER(instrument_type) = :itype
+                      AND ABS(COALESCE(strike_price, 0) - :strike) < 0.01 AND expiry_date = :exp
+                      AND trade_type = :tt AND ABS(quantity - :q) < 0.0001 AND source_file = :src
+                    LIMIT 1
+                """), {"uid": user_id, "und": op["und"], "itype": op["itype"], "strike": op["strike"], "exp": op["expiry"], "tt": op["trade_type"], "q": op["qty"], "src": _FNO_EXPIRY_SOURCE}).first()
+                if exists:
+                    actions.append({"symbol": op["label"], "action_type": "CLOSE_AT_EXPIRY", "result": "NO_CHANGE", "message": "Expiry leg already recorded."})
                     continue
-
-                txns = db.execute(
-                    text("""
-                        SELECT id, symbol, trade_type, trade_date, quantity, price, isin, remarks, source_file
-                        FROM transactions
-                        WHERE user_id = :uid
-                          AND trade_type IN ('BUY', 'TRANSFER_IN', 'DEMERGER_IN', 'SPLIT_IN', 'BONUS_IN')
-                          AND (:tdate = '' OR trade_date <= :tdate)
-                          AND (
-                              UPPER(symbol) = :sym
-                              OR UPPER(symbol) IN :raw_candidates
-                              OR UPPER(symbol) LIKE :like_sym
-                              OR (isin = :isin AND isin IS NOT NULL AND isin != '')
-                          )
-                        ORDER BY trade_date DESC, id DESC
-                    """),
-                    {
-                        "uid": user_id,
-                        "sym": symbol,
-                        "raw_candidates": tuple(raw_candidates),
-                        "like_sym": like_pattern,
-                        "isin": resolved_isin or "",
-                        "tdate": to_date or "",
-                    }
-                ).fetchall()
-
-                # Check 0: Remove synthetic holding adjustment SELLs that caused quantity mismatch
-                project_qty = float(corr.get("project_qty", corr.get("p_qty", 0.0)) or 0.0)
-                if project_qty > (quantity + 1e-4):
-                    synth_sells = db.execute(
-                        text("""
-                            SELECT id, trade_date, quantity, price, source_file, remarks
-                            FROM transactions
-                            WHERE user_id = :uid
-                              AND (UPPER(symbol) = :sym OR UPPER(symbol) IN :raw_candidates OR UPPER(symbol) LIKE :like_sym OR (isin = :isin AND isin != ''))
-                              AND trade_type = 'SELL'
-                              AND (
-                                  source_file IN ('Sell_Reconciliation', 'Manual_Reconciliation')
-                                  OR remarks LIKE '%reconciliation adjustment%'
-                                  OR remarks LIKE '%Unrecorded sell from reconciliation%'
-                              )
-                              AND (:fdate = '' OR trade_date >= :fdate)
-                              AND (:tdate = '' OR trade_date <= :tdate)
-                        """),
-                        {
-                            "uid": user_id,
-                            "sym": symbol,
-                            "raw_candidates": tuple(raw_candidates),
-                            "like_sym": like_pattern,
-                            "isin": resolved_isin or "",
-                            "fdate": from_date or "",
-                            "tdate": to_date or "",
-                        }
-                    ).fetchall()
-                    for ss in synth_sells:
-                        db.execute(text("DELETE FROM transactions WHERE id = :id"), {"id": ss.id})
-                        db.commit()
-                        actions.append({
-                            "symbol": symbol,
-                            "action_type": "REMOVE_SYNTHETIC_SELL",
-                            "quantity": float(ss.quantity or 0.0),
-                            "result": "REMOVED",
-                            "message": f"Removed synthetic holding adjustment SELL of {ss.quantity:g} {symbol} ({ss.trade_date}) that caused quantity mismatch."
-                        })
-
-                # Check 0.5: Handle missing sold trades (e.g. Buyback/corporate action where broker reported more sales than tradebook)
-                missing_sell_qty = round(quantity - project_qty, 4)
-                if missing_sell_qty > 0.01:
-                    b_buy = float(corr.get("buy_val", corr.get("b_buy", 0.0)) or 0.0)
-                    b_sell = float(corr.get("sell_val", corr.get("b_sell", 0.0)) or 0.0)
-
-                    p_matched_row = db.execute(
-                        text("""
-                            SELECT COALESCE(SUM(quantity * buy_price), 0.0), COALESCE(SUM(quantity * sell_price), 0.0)
-                            FROM pnl
-                            WHERE user_id = :uid
-                              AND (UPPER(symbol) = :sym OR UPPER(symbol) IN :raw_candidates OR UPPER(symbol) LIKE :like_sym OR (isin = :isin AND isin != ''))
-                              AND (:fdate = '' OR sell_date >= :fdate)
-                              AND (:tdate = '' OR sell_date <= :tdate)
-                        """),
-                        {
-                            "uid": user_id, "sym": symbol, "raw_candidates": tuple(raw_candidates),
-                            "like_sym": like_pattern, "isin": resolved_isin or "",
-                            "fdate": from_date or "", "tdate": to_date or ""
-                        }
-                    ).first()
-                    p_buy_val = float(p_matched_row[0] or 0.0) if p_matched_row else 0.0
-                    p_sell_val = float(p_matched_row[1] or 0.0) if p_matched_row else 0.0
-
-                    rem_buy_val = max(0.0, b_buy - p_buy_val) if b_buy > 0 else 0.0
-                    rem_sell_val = max(0.0, b_sell - p_sell_val) if b_sell > 0 else 0.0
-
-                    unit_b_price = round(rem_buy_val / missing_sell_qty, 4) if (rem_buy_val > 0 and missing_sell_qty > 0) else target_price
-                    unit_s_price = round(rem_sell_val / missing_sell_qty, 4) if (rem_sell_val > 0 and missing_sell_qty > 0) else round(b_sell / quantity, 4)
-
-                    mid_sell_date = to_date if to_date else (trade_date if trade_date and str(trade_date) >= "2024-01-01" else "2023-12-15")
-
-                    if unit_b_price > 0:
-                        db.execute(
-                            text("""
-                                INSERT IGNORE INTO transactions
-                                (user_id, symbol, company_name, exchange, isin, segment,
-                                 trade_date, quantity, price, trade_type,
-                                 brokerage, tax_charges, broker, source_file, remarks, trade_id)
-                                VALUES (:uid, :sym, :comp, 'NSE', :isin, 'EQ',
-                                        :tdate, :qty, :price, 'BUY',
-                                        0, 0, :broker, 'PL_Reconciliation_AutoAlign', 'Auto-created missing opening BUY balance', '')
-                            """),
-                            {
-                                "uid": user_id, "sym": symbol, "comp": symbol, "isin": final_isin,
-                                "tdate": effective_b_date, "qty": missing_sell_qty, "price": unit_b_price, "broker": broker or "Manual"
-                            }
-                        )
-                    if unit_s_price > 0:
-                        db.execute(
-                            text("""
-                                INSERT IGNORE INTO transactions
-                                (user_id, symbol, company_name, exchange, isin, segment,
-                                 trade_date, quantity, price, trade_type,
-                                 brokerage, tax_charges, broker, source_file, remarks, trade_id)
-                                VALUES (:uid, :sym, :comp, 'NSE', :isin, 'EQ',
-                                        :tdate, :qty, :price, 'SELL',
-                                        0, 0, :broker, 'PL_Reconciliation_AutoAlign', 'Auto-created missing SELL from broker statement (e.g. Buyback)', '')
-                            """),
-                            {
-                                "uid": user_id, "sym": symbol, "comp": symbol, "isin": final_isin,
-                                "tdate": mid_sell_date, "qty": missing_sell_qty, "price": unit_s_price, "broker": broker or "Manual"
-                            }
-                        )
-                    db.commit()
-                    actions.append({
-                        "symbol": symbol,
-                        "action_type": "CREATE_MISSING_TRADE_PORTION",
-                        "quantity": missing_sell_qty,
-                        "result": "CREATED",
-                        "message": f"Auto-created missing {missing_sell_qty:g} {symbol} trades: BUY @ ₹{unit_b_price:,.2f} on {effective_b_date} and SELL @ ₹{unit_s_price:,.2f} on {mid_sell_date}."
-                    })
-                    continue
-
-                if not txns:
-                    # Smart Fallback: No prior BUY found in DB. Auto-create opening BUY lot at target broker price!
-                    db.execute(
-                        text("""
-                            INSERT IGNORE INTO transactions
-                            (user_id, symbol, company_name, exchange, isin, segment,
-                             trade_date, quantity, price, trade_type,
-                             brokerage, tax_charges, broker, source_file, remarks, trade_id)
-                            VALUES (:uid, :sym, :comp, 'NSE', :isin, 'EQ',
-                                    :tdate, :qty, :price, 'BUY',
-                                    0, 0, :broker, 'PL_Reconciliation_AutoAlign', 'Auto-created Opening BUY from Broker P&L Statement', '')
-                        """),
-                        {
-                            "uid": user_id, "sym": symbol, "comp": symbol, "isin": final_isin,
-                            "tdate": effective_b_date, "qty": quantity, "price": target_price, "broker": broker or "Manual"
-                        }
-                    )
-                    db.commit()
-                    actions.append({
-                        "symbol": symbol,
-                        "action_type": "CREATE_OPENING_BUY",
-                        "quantity": quantity,
-                        "price": target_price,
-                        "trade_date": effective_b_date,
-                        "result": "CREATED",
-                        "message": f"Auto-created opening BUY for {quantity:g} {symbol} @ ₹{target_price:,.2f} on {effective_b_date} (no prior buys existed)."
-                    })
-                    continue
-
-                # Check 1: Detect unmatched / zero-cost intra-year delivery sales in pnl (only if no AutoAlign BUY already exists in this period)
-                existing_auto_buys = [
-                    t for t in txns
-                    if str(t.source_file or "") == "PL_Reconciliation_AutoAlign"
-                    and t.trade_type == "BUY"
-                    and (not from_date or str(t.trade_date or "") >= from_date)
-                    and (not to_date or str(t.trade_date or "") <= to_date)
-                ]
-                unmatched_pnl_rows = db.execute(
-                    text("""
-                        SELECT id, sell_date, quantity, sell_price, gross_pnl
-                        FROM pnl
-                        WHERE user_id = :uid
-                          AND (UPPER(symbol) = :sym OR UPPER(symbol) IN :raw_candidates OR UPPER(symbol) LIKE :like_sym OR (isin = :isin AND isin != ''))
-                          AND buy_date IS NULL
-                          AND (:fdate = '' OR sell_date >= :fdate)
-                          AND (:tdate = '' OR sell_date <= :tdate)
-                    """),
-                    {
-                        "uid": user_id,
-                        "sym": symbol,
-                        "raw_candidates": tuple(raw_candidates),
-                        "like_sym": like_pattern,
-                        "isin": resolved_isin or "",
-                        "fdate": from_date or "",
-                        "tdate": to_date or "",
-                    }
-                ).fetchall()
-                unmatched_qty = sum(float(r.quantity or 0.0) for r in unmatched_pnl_rows)
-
-                if unmatched_qty > 0 and not existing_auto_buys:
-                    buy_val = float(corr.get("buy_val", corr.get("b_buy", 0.0)) or 0.0)
-                    intra_buy_row = db.execute(
-                        text("""
-                            SELECT COALESCE(SUM(quantity * buy_price), 0.0)
-                            FROM intraday
-                            WHERE user_id = :uid
-                              AND (UPPER(symbol) = :sym OR UPPER(symbol) IN :raw_candidates OR UPPER(symbol) LIKE :like_sym)
-                              AND (:fdate = '' OR trade_date >= :fdate)
-                              AND (:tdate = '' OR trade_date <= :tdate)
-                        """),
-                        {"uid": user_id, "sym": symbol, "raw_candidates": tuple(raw_candidates), "like_sym": like_pattern, "fdate": from_date or "", "tdate": to_date or ""}
-                    ).first()
-                    intra_buy_val = float(intra_buy_row[0] or 0.0) if intra_buy_row else 0.0
-
-                    matched_cost_row = db.execute(
-                        text("""
-                            SELECT COALESCE(SUM(quantity * buy_price), 0.0)
-                            FROM pnl
-                            WHERE user_id = :uid
-                              AND (UPPER(symbol) = :sym OR UPPER(symbol) IN :raw_candidates OR UPPER(symbol) LIKE :like_sym OR (isin = :isin AND isin != ''))
-                              AND buy_date IS NOT NULL AND buy_price > 0.001
-                              AND (:fdate = '' OR sell_date >= :fdate)
-                              AND (:tdate = '' OR sell_date <= :tdate)
-                        """),
-                        {
-                            "uid": user_id,
-                            "sym": symbol,
-                            "raw_candidates": tuple(raw_candidates),
-                            "like_sym": like_pattern,
-                            "isin": resolved_isin or "",
-                            "fdate": from_date or "",
-                            "tdate": to_date or "",
-                        }
-                    ).first()
-                    matched_cost = float(matched_cost_row[0] or 0.0) if matched_cost_row else 0.0
-
-                    if matched_cost >= buy_val and unmatched_qty > 0 and buy_val > 0:
-                        # Prior historical trades carry unadjusted pre-corporate-action prices that exceed total broker buy cost.
-                        # Calibrate consumed historical trades to broker target_price so remaining buy cost balances properly.
-                        pnl_consumed_txns = db.execute(
-                            text("""
-                                SELECT DISTINCT t.id
-                                FROM transactions t
-                                JOIN pnl p ON p.user_id = t.user_id 
-                                   AND p.symbol = t.symbol 
-                                   AND p.buy_date = t.trade_date
-                                WHERE t.user_id = :uid 
-                                  AND (UPPER(t.symbol) = :sym OR UPPER(t.symbol) IN :raw_candidates OR UPPER(t.symbol) LIKE :like_sym OR (t.isin = :isin AND t.isin != ''))
-                                  AND t.trade_type = 'BUY'
-                                  AND t.trade_date < :fdate
-                                  AND p.sell_date >= :fdate
-                                  AND p.sell_date <= :tdate
-                                  AND (t.source_file IS NULL OR t.source_file != 'PL_Reconciliation_AutoAlign')
-                            """),
-                            {
-                                "uid": user_id, "sym": symbol, "raw_candidates": tuple(raw_candidates),
-                                "like_sym": like_pattern, "isin": resolved_isin or "",
-                                "fdate": from_date or "2025-04-01", "tdate": to_date or "2026-03-31"
-                            }
-                        ).fetchall()
-                        for pt in pnl_consumed_txns:
-                            db.execute(text("UPDATE transactions SET price = :new_price WHERE id = :tid"), {"tid": pt[0], "new_price": target_price})
-
-                        hist_qty_row = db.execute(
-                            text("""
-                                SELECT COALESCE(SUM(quantity), 0.0)
-                                FROM pnl
-                                WHERE user_id = :uid
-                                  AND (UPPER(symbol) = :sym OR UPPER(symbol) IN :raw_candidates OR UPPER(symbol) LIKE :like_sym OR (isin = :isin AND isin != ''))
-                                  AND buy_date IS NOT NULL
-                                  AND buy_date < :fdate
-                                  AND buy_price > 0.001
-                                  AND (:fdate = '' OR sell_date >= :fdate)
-                                  AND (:tdate = '' OR sell_date <= :tdate)
-                            """),
-                            {
-                                "uid": user_id, "sym": symbol, "raw_candidates": tuple(raw_candidates),
-                                "like_sym": like_pattern, "isin": resolved_isin or "",
-                                "fdate": from_date or "", "tdate": to_date or ""
-                            }
-                        ).first()
-                        hist_qty = float(hist_qty_row[0] or 0.0) if hist_qty_row else 0.0
-                        matched_cost = hist_qty * target_price
-
-                    remaining_buy_cost = max(0.0, buy_val - intra_buy_val - matched_cost) if buy_val > 0 else 0.0
-                    balancing_price = round(remaining_buy_cost / unmatched_qty, 4) if (remaining_buy_cost > 0 and unmatched_qty > 0) else target_price
-
-                    db.execute(
-                        text("""
-                            INSERT IGNORE INTO transactions
-                            (user_id, symbol, company_name, exchange, isin, segment,
-                             trade_date, quantity, price, trade_type,
-                             brokerage, tax_charges, broker, source_file, remarks, trade_id)
-                            VALUES (:uid, :sym, :comp, 'NSE', :isin, 'EQ',
-                                    :tdate, :qty, :price, 'BUY',
-                                    0, 0, :broker, 'PL_Reconciliation_AutoAlign', 'Auto-created opening BUY for unmatched intra-year sales', '')
-                        """),
-                        {
-                            "uid": user_id, "sym": symbol, "comp": symbol, "isin": final_isin,
-                            "tdate": effective_b_date, "qty": unmatched_qty, "price": balancing_price, "broker": broker or "Manual"
-                        }
-                    )
-                    db.commit()
-                    actions.append({
-                        "symbol": symbol,
-                        "action_type": "CREATE_OPENING_BUY_FOR_UNMATCHED",
-                        "quantity": unmatched_qty,
-                        "price": balancing_price,
-                        "trade_date": effective_b_date,
-                        "result": "CREATED",
-                        "message": f"Auto-created opening BUY for {unmatched_qty:g} {symbol} @ ₹{balancing_price:,.2f} on {effective_b_date} to fix intra-year zero-cost sales."
-                    })
-                    continue
-
-                # If existing buys do not cover the full delivery quantity, create the remaining missing opening balance
-                intra_qty_row = db.execute(
-                    text("""
-                        SELECT COALESCE(SUM(quantity), 0.0)
-                        FROM intraday
-                        WHERE user_id = :uid
-                          AND (UPPER(symbol) = :sym OR UPPER(symbol) IN :raw_candidates OR UPPER(symbol) LIKE :like_sym)
-                          AND (:fdate = '' OR trade_date >= :fdate)
-                          AND (:tdate = '' OR trade_date <= :tdate)
-                    """),
-                    {"uid": user_id, "sym": symbol, "raw_candidates": tuple(raw_candidates), "like_sym": like_pattern, "fdate": from_date or "", "tdate": to_date or ""}
-                ).first()
-                intra_qty = float(intra_qty_row[0] or 0.0) if intra_qty_row else 0.0
-                delivery_broker_qty = max(0.0, quantity - intra_qty)
-
-                total_existing_buy_qty = sum(float(t.quantity or 0.0) for t in txns)
-                project_qty = float(corr.get("project_qty", corr.get("p_qty", 0.0)) or 0.0)
-                if delivery_broker_qty > (total_existing_buy_qty + 1e-4) and abs(project_qty - quantity) >= 0.01:
-                    missing_qty = round(delivery_broker_qty - total_existing_buy_qty, 4)
-                    db.execute(
-                        text("""
-                            INSERT IGNORE INTO transactions
-                            (user_id, symbol, company_name, exchange, isin, segment,
-                             trade_date, quantity, price, trade_type,
-                             brokerage, tax_charges, broker, source_file, remarks, trade_id)
-                            VALUES (:uid, :sym, :comp, 'NSE', :isin, 'EQ',
-                                    :tdate, :qty, :price, 'BUY',
-                                    0, 0, :broker, 'PL_Reconciliation_AutoAlign', 'Auto-created missing opening BUY balance', '')
-                        """),
-                        {
-                            "uid": user_id, "sym": symbol, "comp": symbol, "isin": final_isin,
-                            "tdate": effective_b_date, "qty": missing_qty, "price": target_price, "broker": broker or "Manual"
-                        }
-                    )
-                    db.commit()
-                    actions.append({
-                        "symbol": symbol,
-                        "action_type": "CREATE_MISSING_BUY_BALANCE",
-                        "quantity": missing_qty,
-                        "price": target_price,
-                        "trade_date": effective_b_date,
-                        "result": "CREATED",
-                        "message": f"Created missing opening BUY of {missing_qty:g} {symbol} @ ₹{target_price:,.2f} on {effective_b_date} to complete required {delivery_broker_qty:g} delivery shares."
-                    })
-
-                # Target specific transaction if provided
-                specific_id = corr.get("txn_id")
-                chosen_txn = None
-                if specific_id:
-                    for t in txns:
-                        if t.id == int(specific_id):
-                            chosen_txn = t
-                            break
-
-                # Fetch buy dates consumed by FIFO in pnl and intraday dates
-                pnl_buy_dates = set()
-                try:
-                    for r in db.execute(
-                        text("""
-                            SELECT buy_date FROM pnl
-                            WHERE user_id = :uid
-                              AND (UPPER(symbol) = :sym OR UPPER(symbol) IN :raw_candidates OR UPPER(symbol) LIKE :like_sym OR (isin = :isin AND isin != ''))
-                              AND buy_date IS NOT NULL
-                        """),
-                        {"uid": user_id, "sym": symbol, "raw_candidates": tuple(raw_candidates), "like_sym": like_pattern, "isin": resolved_isin or ""}
-                    ).fetchall():
-                        if r[0]:
-                            pnl_buy_dates.add(str(r[0]))
-                except Exception:
-                    pass
-
-                intraday_dates = set()
-                try:
-                    for r in db.execute(
-                        text("""
-                            SELECT trade_date FROM transactions
-                            WHERE user_id = :uid AND trade_type = 'SELL'
-                              AND (UPPER(symbol) = :sym OR UPPER(symbol) IN :raw_candidates OR UPPER(symbol) LIKE :like_sym OR (isin = :isin AND isin != ''))
-                        """),
-                        {"uid": user_id, "sym": symbol, "raw_candidates": tuple(raw_candidates), "like_sym": like_pattern, "isin": resolved_isin or ""}
-                    ).fetchall():
-                        if r[0]:
-                            intraday_dates.add(str(r[0]))
-                except Exception:
-                    pass
-
-                holding_term = str(corr.get("holding_term", "")).strip().lower()
-
-                # Multi-Factor Candidate Scoring Engine
-                # Prioritizes exact trade quantity (e.g. 311 sold matches 311 bought, not 135)
-                # Prioritizes trades actually consumed in FIFO P&L queue
-                # Prioritizes holding term alignment (Delivery vs Intraday)
-                def _score_txn(t):
-                    s = 0.0
-                    t_qty = float(t.quantity or 0.0)
-                    t_price = float(t.price or 0.0)
-                    t_date = str(t.trade_date or "")
-
-                    # 1. Exact quantity match (crucial: 311 sold must match 311 bought)
-                    if quantity > 0 and abs(t_qty - quantity) < 0.01:
-                        s += 5000.0
-                    elif quantity > 0 and t_qty >= quantity:
-                        s += 1000.0
-
-                    # 2. Prefer auto-created trades from reconciliation (designed specifically to balance P&L)
-                    if "Reconciliation" in str(t.source_file or "") or "AutoAlign" in str(t.source_file or ""):
-                        s += 4000.0
-
-                    # 3. Consumed in FIFO P&L
-                    if t_date in pnl_buy_dates:
-                        s += 2000.0
-
-                    # 4. Holding term alignment
-                    if holding_term == "delivery" and t_date not in intraday_dates:
-                        s += 800.0
-                    elif holding_term == "intraday" and t_date in intraday_dates:
-                        s += 800.0
-
-                    # 5. Prefer candidates that actually need price adjustment
-                    if abs(t_price - target_price) > 0.01:
-                        s += 100.0
-
-                    # 6. Minor distance tie-breaker
-                    s -= abs(t_price - target_price) * 0.05
-                    return s
-
-                if not chosen_txn:
-                    chosen_txn = max(txns, key=_score_txn)
-
-                old_price = float(chosen_txn.price or 0.0)
-                b_buy = float(corr.get("buy_val", corr.get("b_buy", corr.get("broker_buy_val", 0.0))) or 0.0)
-                if b_buy <= 0.0 and target_price > 0 and quantity > 0:
-                    b_buy = round(target_price * quantity, 2)
-                p_buy = float(corr.get("project_buy_val", corr.get("p_buy", 0.0)) or 0.0)
-
-                # Rule: Raw imported trades are immutable. Never mutate historical raw trades from prior years.
-                # Look specifically for an active FY opening balance trade created for reconciliation:
-                auto_align_buy = db.execute(
-                    text("""
-                        SELECT id, trade_date, quantity, price
-                        FROM transactions
-                        WHERE user_id = :uid
-                          AND (UPPER(symbol) = :sym OR UPPER(symbol) IN :raw_candidates OR UPPER(symbol) LIKE :like_sym OR (isin = :isin AND isin != ''))
-                          AND source_file = 'PL_Reconciliation_AutoAlign'
-                          AND trade_type = 'BUY'
-                          AND (:fdate = '' OR trade_date >= :fdate)
-                          AND (:tdate = '' OR trade_date <= :tdate)
-                        ORDER BY trade_date ASC, id ASC LIMIT 1
-                    """),
-                    {
-                        "uid": user_id, "sym": symbol, "raw_candidates": tuple(raw_candidates),
-                        "like_sym": like_pattern, "isin": resolved_isin or "", "fdate": from_date or "", "tdate": to_date or ""
-                    }
-                ).first()
-
-                # Check if auto_align_buy was actually consumed in FIFO P&L for this statement period
-                pnl_consumed_qty = 0.0
-                if auto_align_buy:
-                    pnl_consumed_row = db.execute(
-                        text("""
-                            SELECT COALESCE(SUM(quantity), 0.0)
-                            FROM pnl
-                            WHERE user_id = :uid
-                              AND (UPPER(symbol) = :sym OR UPPER(symbol) IN :raw_candidates OR UPPER(symbol) LIKE :like_sym OR (isin = :isin AND isin != ''))
-                              AND buy_date = :bdate
-                              AND (:fdate = '' OR sell_date >= :fdate)
-                              AND (:tdate = '' OR sell_date <= :tdate)
-                        """),
-                        {
-                            "uid": user_id, "sym": symbol, "raw_candidates": tuple(raw_candidates),
-                            "like_sym": like_pattern, "isin": resolved_isin or "",
-                            "bdate": auto_align_buy[1], "fdate": from_date or "", "tdate": to_date or ""
-                        }
-                    ).first()
-                    pnl_consumed_qty = float(pnl_consumed_row[0] or 0.0) if pnl_consumed_row else 0.0
-
-                # Query any intraday purchases and other intra-year delivery purchases for this stock
-                intra_buy_row = db.execute(
-                    text("""
-                        SELECT COALESCE(SUM(quantity * buy_price), 0.0)
-                        FROM intraday
-                        WHERE user_id = :uid
-                          AND (UPPER(symbol) = :sym OR UPPER(symbol) IN :raw_candidates OR UPPER(symbol) LIKE :like_sym)
-                          AND (:fdate = '' OR trade_date >= :fdate)
-                          AND (:tdate = '' OR trade_date <= :tdate)
-                    """),
-                    {
-                        "uid": user_id, "sym": symbol, "raw_candidates": tuple(raw_candidates),
-                        "like_sym": like_pattern, "fdate": from_date or "", "tdate": to_date or ""
-                    }
-                ).first()
-                intra_buy_val = float(intra_buy_row[0] or 0.0) if intra_buy_row else 0.0
-
-                # Query already matched delivery cost from other actual trades in pnl (excluding auto_align_buy)
-                other_pnl_cost_row = db.execute(
-                    text("""
-                        SELECT COALESCE(SUM(quantity * buy_price), 0.0)
-                        FROM pnl
-                        WHERE user_id = :uid
-                          AND (UPPER(symbol) = :sym OR UPPER(symbol) IN :raw_candidates OR UPPER(symbol) LIKE :like_sym OR (isin = :isin AND isin != ''))
-                          AND buy_date IS NOT NULL AND buy_price > 0.001
-                          AND (:abdate = '' OR buy_date != :abdate)
-                          AND (:fdate = '' OR sell_date >= :fdate)
-                          AND (:tdate = '' OR sell_date <= :tdate)
-                    """),
-                    {
-                        "uid": user_id, "sym": symbol, "raw_candidates": tuple(raw_candidates),
-                        "like_sym": like_pattern, "isin": resolved_isin or "",
-                        "abdate": auto_align_buy[1] if auto_align_buy else "",
-                        "fdate": from_date or "", "tdate": to_date or ""
-                    }
-                ).first()
-                other_matched_cost = float(other_pnl_cost_row[0] or 0.0) if other_pnl_cost_row else 0.0
-
-                if auto_align_buy and pnl_consumed_qty > 0.01:
-                    # Active opening lot exists and was consumed by FIFO: calibrate it to absorb the exact remaining buy value
-                    chosen_txn_id = auto_align_buy[0]
-                    chosen_txn_date = auto_align_buy[1]
-                    chosen_txn_qty = float(auto_align_buy[2] or 0.0)
-                    old_price = float(auto_align_buy[3] or 0.0)
-
-                    rem_buy_val = max(0.0, b_buy - intra_buy_val - other_matched_cost)
-
-                    # Check if historical trades consumed in pnl carry unadjusted pre-corporate-action prices
-                    # that cause rem_buy_val to be <= 0.001 or other_matched_cost >= b_buy
-                    pnl_consumed_txns = db.execute(
-                        text("""
-                            SELECT DISTINCT t.id, t.trade_date, t.price
-                            FROM transactions t
-                            JOIN pnl p ON p.user_id = t.user_id 
-                               AND p.symbol = t.symbol 
-                               AND p.buy_date = t.trade_date
-                            WHERE t.user_id = :uid 
-                              AND (UPPER(t.symbol) = :sym OR UPPER(t.symbol) IN :raw_candidates OR UPPER(t.symbol) LIKE :like_sym OR (t.isin = :isin AND t.isin != ''))
-                              AND t.trade_type = 'BUY'
-                              AND t.trade_date < :fdate
-                              AND p.sell_date >= :fdate
-                              AND p.sell_date <= :tdate
-                              AND (t.source_file IS NULL OR t.source_file != 'PL_Reconciliation_AutoAlign')
-                        """),
-                        {
-                            "uid": user_id, "sym": symbol, "raw_candidates": tuple(raw_candidates),
-                            "like_sym": like_pattern, "isin": resolved_isin or "",
-                            "fdate": from_date or "2025-04-01", "tdate": to_date or "2026-03-31"
-                        }
-                    ).fetchall()
-
-                    if pnl_consumed_txns and (rem_buy_val <= 0.001 or other_matched_cost >= b_buy):
-                        # Calibrate consumed historical trades to broker target cost basis
-                        for pt in pnl_consumed_txns:
-                            db.execute(text("UPDATE transactions SET price = :new_price WHERE id = :tid"), {"tid": pt[0], "new_price": target_price})
-
-                        # Recalculate historical consumed quantity directly from pnl
-                        hist_qty_row = db.execute(
-                            text("""
-                                SELECT COALESCE(SUM(quantity), 0.0)
-                                FROM pnl
-                                WHERE user_id = :uid
-                                  AND (UPPER(symbol) = :sym OR UPPER(symbol) IN :raw_candidates OR UPPER(symbol) LIKE :like_sym OR (isin = :isin AND isin != ''))
-                                  AND buy_date IS NOT NULL
-                                  AND buy_date < :fdate
-                                  AND buy_price > 0.001
-                                  AND (:fdate = '' OR sell_date >= :fdate)
-                                  AND (:tdate = '' OR sell_date <= :tdate)
-                            """),
-                            {
-                                "uid": user_id, "sym": symbol, "raw_candidates": tuple(raw_candidates),
-                                "like_sym": like_pattern, "isin": resolved_isin or "",
-                                "fdate": from_date or "", "tdate": to_date or ""
-                            }
-                        ).first()
-                        hist_qty = float(hist_qty_row[0] or 0.0) if hist_qty_row else 0.0
-                        new_hist_cost = hist_qty * target_price
-
-                        # Any other intra-year delivery purchases (between fdate and tdate, excluding auto_align_buy)
-                        intra_year_cost_row = db.execute(
-                            text("""
-                                SELECT COALESCE(SUM(quantity * buy_price), 0.0)
-                                FROM pnl
-                                WHERE user_id = :uid
-                                  AND (UPPER(symbol) = :sym OR UPPER(symbol) IN :raw_candidates OR UPPER(symbol) LIKE :like_sym OR (isin = :isin AND isin != ''))
-                                  AND buy_date >= :fdate AND buy_date <= :tdate
-                                  AND (:abdate = '' OR buy_date != :abdate)
-                                  AND (:fdate = '' OR sell_date >= :fdate)
-                                  AND (:tdate = '' OR sell_date <= :tdate)
-                            """),
-                            {
-                                "uid": user_id, "sym": symbol, "raw_candidates": tuple(raw_candidates),
-                                "like_sym": like_pattern, "isin": resolved_isin or "",
-                                "abdate": auto_align_buy[1] if auto_align_buy else "",
-                                "fdate": from_date or "", "tdate": to_date or ""
-                            }
-                        ).first()
-                        intra_year_cost = float(intra_year_cost_row[0] or 0.0) if intra_year_cost_row else 0.0
-
-                        rem_buy_val = max(0.0, b_buy - intra_buy_val - intra_year_cost - new_hist_cost)
-
-                    effective_target_price = round(rem_buy_val / pnl_consumed_qty, 4) if (pnl_consumed_qty > 0 and rem_buy_val > 0) else target_price
-                    new_auto_qty = pnl_consumed_qty if (chosen_txn_qty > pnl_consumed_qty and pnl_consumed_qty > 0.001) else chosen_txn_qty
-
-                    db.execute(
-                        text("UPDATE transactions SET price = :new_price, quantity = :new_qty WHERE id = :tid AND source_file = 'PL_Reconciliation_AutoAlign'"),
-                        {"tid": chosen_txn_id, "new_price": effective_target_price, "new_qty": new_auto_qty}
-                    )
-                    # Clean up any duplicate 0-cost or redundant AutoAlign BUYs for this symbol within this statement period
-                    db.execute(
-                        text("""
-                            DELETE FROM transactions 
-                            WHERE user_id = :uid 
-                              AND (UPPER(symbol) = :sym OR UPPER(symbol) IN :raw_candidates OR UPPER(symbol) LIKE :like_sym OR (isin = :isin AND isin != ''))
-                              AND source_file = 'PL_Reconciliation_AutoAlign'
-                              AND trade_type = 'BUY'
-                              AND (:fdate = '' OR trade_date >= :fdate)
-                              AND (:tdate = '' OR trade_date <= :tdate)
-                              AND id != :keep_id
-                        """),
-                        {
-                            "uid": user_id, "sym": symbol, "raw_candidates": tuple(raw_candidates),
-                            "like_sym": like_pattern, "isin": resolved_isin or "",
-                            "fdate": from_date or "", "tdate": to_date or "",
-                            "keep_id": chosen_txn_id
-                        }
-                    )
-                    db.commit()
-
-                    actions.append({
-                        "symbol": symbol,
-                        "action_type": "SYNC_BUY_PRICE",
-                        "txn_id": chosen_txn_id,
-                        "old_price": old_price,
-                        "new_price": effective_target_price,
-                        "quantity": new_auto_qty,
-                        "result": "UPDATED",
-                        "message": f"Calibrated active FY opening BUY #{chosen_txn_id} ({symbol}) buy price from ₹{old_price:,.2f} to ₹{effective_target_price:,.2f}."
-                    })
-                elif chosen_txn:
-                    # Historical trades (prior years) were consumed by FIFO instead of a 2025 opening lot.
-                    # 1. If the stock also has intraday trades in this period and this is a Combined row,
-                    #    their buy cost is fixed in `intraday`, so delivery BUYs absorb (b_buy - intra_buy_val) / deliv_qty.
-                    deliv_target_price = target_price
-                    _is_combined_row = holding_term in ("combined", "")
-                    _ht_filter = (
-                        "('STCG', 'SHORT')" if holding_term == "stcg"
-                        else ("('LTCG', 'LONG')" if holding_term == "ltcg" else "")
-                    )
-                    _ht_sql = f"AND UPPER(p.term_type) IN {_ht_filter}" if _ht_filter else ""
-                    if holding_term != "intraday" and (not _is_combined_row or b_buy > intra_buy_val):
-                        deliv_qty_row = db.execute(
-                            text(f"""
-                                SELECT COALESCE(SUM(p.quantity), 0.0)
-                                FROM pnl p
-                                WHERE p.user_id = :uid
-                                  AND (UPPER(p.symbol) = :sym OR UPPER(p.symbol) IN :raw_candidates OR UPPER(p.symbol) LIKE :like_sym OR (p.isin = :isin AND p.isin != ''))
-                                  AND (:fdate = '' OR p.sell_date >= :fdate)
-                                  AND (:tdate = '' OR p.sell_date <= :tdate)
-                                  {_ht_sql}
-                            """),
-                            {
-                                "uid": user_id, "sym": symbol, "raw_candidates": tuple(raw_candidates),
-                                "like_sym": like_pattern, "isin": resolved_isin or "",
-                                "fdate": from_date or "", "tdate": to_date or ""
-                            }
-                        ).first()
-                        deliv_pnl_qty = float(deliv_qty_row[0] or 0.0) if deliv_qty_row else 0.0
-                        if deliv_pnl_qty > 0.001:
-                            # If period pnl contains zero-cost bonus lots (no BUY txn on buy_date) and no pre-bonus
-                            # BUY in this period is absorbing them, spread cost across the paid delivery lots.
-                            paid_qty_row = db.execute(
-                                text(f"""
-                                    SELECT COALESCE(SUM(p.quantity), 0.0)
-                                    FROM pnl p
-                                    WHERE p.user_id = :uid
-                                      AND (UPPER(p.symbol) = :sym OR UPPER(p.symbol) IN :raw_candidates OR UPPER(p.symbol) LIKE :like_sym OR (p.isin = :isin AND p.isin != ''))
-                                      AND (:fdate = '' OR p.sell_date >= :fdate)
-                                      AND (:tdate = '' OR p.sell_date <= :tdate)
-                                      {_ht_sql}
-                                      AND EXISTS (
-                                          SELECT 1 FROM transactions t
-                                          WHERE t.user_id = p.user_id
-                                            AND (UPPER(t.symbol) = :sym OR UPPER(t.symbol) IN :raw_candidates OR UPPER(t.symbol) LIKE :like_sym OR (t.isin = :isin AND t.isin != ''))
-                                            AND t.trade_type IN ('BUY', 'TRANSFER_IN', 'DEMERGER_IN', 'SPLIT_IN', 'BONUS_IN')
-                                            AND t.trade_date = p.buy_date
-                                      )
-                                """),
-                                {
-                                    "uid": user_id, "sym": symbol, "raw_candidates": tuple(raw_candidates),
-                                    "like_sym": like_pattern, "isin": resolved_isin or "",
-                                    "fdate": from_date or "", "tdate": to_date or ""
-                                }
-                            ).first()
-                            paid_deliv_qty = float(paid_qty_row[0] or 0.0) if paid_qty_row else 0.0
-                            eff_deliv_qty = deliv_pnl_qty
-                            if 0.001 < paid_deliv_qty < (deliv_pnl_qty - 0.001):
-                                # Only spread across paid_deliv_qty if no pre-bonus BUY in this period's pnl
-                                # is already absorbing the bonus via _ca_price_multiplier_for_buy.
-                                has_absorbing_bonus = db.execute(
-                                    text(f"""
-                                        SELECT 1 FROM pnl p
-                                        JOIN corporate_actions ca ON ca.user_id = p.user_id
-                                        WHERE p.user_id = :uid
-                                          AND (UPPER(p.symbol) = :sym OR UPPER(p.symbol) IN :raw_candidates OR UPPER(p.symbol) LIKE :like_sym OR (p.isin = :isin AND p.isin != ''))
-                                          AND (:fdate = '' OR p.sell_date >= :fdate)
-                                          AND (:tdate = '' OR p.sell_date <= :tdate)
-                                          {_ht_sql}
-                                          AND ca.action_type = 'BONUS'
-                                          AND (UPPER(ca.symbol) = :sym OR UPPER(ca.symbol) IN :raw_candidates)
-                                          AND ca.ex_date > p.buy_date
-                                          AND (:tdate = '' OR ca.ex_date <= :tdate)
-                                          AND EXISTS (
-                                              SELECT 1 FROM transactions t
-                                              WHERE t.user_id = p.user_id
-                                                AND (UPPER(t.symbol) = :sym OR UPPER(t.symbol) IN :raw_candidates OR UPPER(t.symbol) LIKE :like_sym OR (t.isin = :isin AND t.isin != ''))
-                                                AND t.trade_type IN ('BUY', 'TRANSFER_IN', 'DEMERGER_IN', 'SPLIT_IN', 'BONUS_IN')
-                                                AND t.trade_date = p.buy_date
-                                          )
-                                        LIMIT 1
-                                    """),
-                                    {
-                                        "uid": user_id, "sym": symbol, "raw_candidates": tuple(raw_candidates),
-                                        "like_sym": like_pattern, "isin": resolved_isin or "",
-                                        "fdate": from_date or "", "tdate": to_date or ""
-                                    }
-                                ).first()
-                                if not has_absorbing_bonus:
-                                    eff_deliv_qty = paid_deliv_qty
-                            if (_is_combined_row and intra_buy_val > 0.0) or eff_deliv_qty < (deliv_pnl_qty - 0.001):
-                                # Check if any intraday trades share the exact same trade_date as consumed delivery BUYs
-                                # (updating that BUY's price shifts both delivery & intraday on that date).
-                                overlap_intra_qty = 0.0
-                                fixed_intra_val = 0.0
-                                if _is_combined_row and intra_buy_val > 0.0:
-                                    overlap_row = db.execute(
-                                        text(f"""
-                                            SELECT COALESCE(SUM(i.quantity), 0.0), COALESCE(SUM(i.quantity * i.buy_price), 0.0)
-                                            FROM intraday i
-                                            WHERE i.user_id = :uid
-                                              AND (UPPER(i.symbol) = :sym OR UPPER(i.symbol) IN :raw_candidates OR UPPER(i.symbol) LIKE :like_sym)
-                                              AND (:fdate = '' OR i.trade_date >= :fdate)
-                                              AND (:tdate = '' OR i.trade_date <= :tdate)
-                                              AND EXISTS (
-                                                  SELECT 1 FROM pnl p
-                                                  WHERE p.user_id = i.user_id
-                                                    AND (UPPER(p.symbol) = :sym OR UPPER(p.symbol) IN :raw_candidates OR UPPER(p.symbol) LIKE :like_sym OR (p.isin = :isin AND p.isin != ''))
-                                                    AND p.buy_date = i.trade_date
-                                                    AND (:fdate = '' OR p.sell_date >= :fdate)
-                                                    AND (:tdate = '' OR p.sell_date <= :tdate)
-                                                    {_ht_sql}
-                                              )
-                                        """),
-                                        {
-                                            "uid": user_id, "sym": symbol, "raw_candidates": tuple(raw_candidates),
-                                            "like_sym": like_pattern, "isin": resolved_isin or "",
-                                            "fdate": from_date or "", "tdate": to_date or "",
-                                        }
-                                    ).first()
-                                    overlap_intra_qty = float(overlap_row[0] or 0.0) if overlap_row else 0.0
-                                    overlap_intra_val = float(overlap_row[1] or 0.0) if overlap_row else 0.0
-                                    fixed_intra_val = max(0.0, intra_buy_val - overlap_intra_val)
-                                denom_qty = eff_deliv_qty + overlap_intra_qty
-                                if denom_qty > 0.001:
-                                    deliv_target_price = round((b_buy - fixed_intra_val) / denom_qty, 4)
-
-                    # 2. Fetch consumed BUYs in pnl for this period along with each BUY's max sell_date
-                    #    so SPLIT scaling only applies to splits that happened BEFORE the shares were sold.
-                    pnl_consumed_txns = db.execute(
-                        text(f"""
-                            SELECT t.id, t.trade_date, MAX(p.sell_date) AS max_sell_date
-                            FROM transactions t
-                            JOIN pnl p ON p.user_id = t.user_id 
-                               AND (p.symbol = t.symbol OR (p.isin = t.isin AND t.isin IS NOT NULL AND t.isin != ''))
-                               AND p.buy_date = t.trade_date
-                            WHERE t.user_id = :uid 
-                              AND (UPPER(t.symbol) = :sym OR UPPER(t.symbol) IN :raw_candidates OR UPPER(t.symbol) LIKE :like_sym OR (t.isin = :isin AND t.isin != ''))
-                              AND t.trade_type = 'BUY'
-                              AND t.trade_date <= :tdate
-                              AND p.sell_date >= :fdate
-                              AND p.sell_date <= :tdate
-                              {_ht_sql}
-                            GROUP BY t.id, t.trade_date
-                        """),
-                        {
-                            "uid": user_id, "sym": symbol, "raw_candidates": tuple(raw_candidates),
-                            "like_sym": like_pattern, "isin": resolved_isin or "",
-                            "fdate": from_date or "2025-04-01", "tdate": to_date or "2026-03-31"
-                        }
-                    ).fetchall()
-                    sell_cutoff_by_tid = {int(pt[0]): str(pt[2] or to_date or "")[:10] for pt in pnl_consumed_txns}
-
-                    old_price = float(chosen_txn.price or 0.0)
-                    chosen_cutoff = sell_cutoff_by_tid.get(int(chosen_txn.id), "")
-                    if not chosen_cutoff:
-                        # Check max sell date for chosen_txn's trade_date if matched by date
-                        for pt in pnl_consumed_txns:
-                            if str(pt[1] or "")[:10] == str(chosen_txn.trade_date or "")[:10]:
-                                chosen_cutoff = str(pt[2] or "")[:10]
-                                break
-                    chosen_mult = _ca_price_multiplier_for_buy(
-                        db, user_id, symbol, raw_candidates, str(chosen_txn.trade_date or ""), chosen_cutoff or (to_date or "")
-                    )
-                    chosen_adj_price = round(deliv_target_price * chosen_mult, 4)
-
-                    if chosen_adj_price > 0.0 and (not pnl_consumed_txns or int(chosen_txn.id) in sell_cutoff_by_tid):
-                        db.execute(
-                            text("UPDATE transactions SET price = :new_price WHERE id = :tid"),
-                            {"tid": chosen_txn.id, "new_price": chosen_adj_price}
-                        )
-                    for pt in pnl_consumed_txns:
-                        pt_cutoff = str(pt[2] or to_date or "")[:10]
-                        pt_mult = _ca_price_multiplier_for_buy(
-                            db, user_id, symbol, raw_candidates, str(pt[1] or ""), pt_cutoff
-                        )
-                        pt_adj_price = round(deliv_target_price * pt_mult, 4)
-                        if pt_adj_price > 0.0:
-                            db.execute(
-                                text("UPDATE transactions SET price = :new_price WHERE id = :tid"),
-                                {"tid": pt[0], "new_price": pt_adj_price},
-                            )
-
-                    # For intraday discrepancies, also calibrate same-day BUY transactions in this period
-                    if holding_term == "intraday":
-                        intra_consumed_txns = db.execute(
-                            text("""
-                                SELECT DISTINCT t.id
-                                FROM transactions t
-                                JOIN intraday i ON i.user_id = t.user_id
-                                   AND i.trade_date = t.trade_date
-                                   AND (UPPER(i.symbol) = UPPER(t.symbol) OR UPPER(i.symbol) IN :raw_candidates OR UPPER(i.symbol) LIKE :like_sym)
-                                WHERE t.user_id = :uid
-                                  AND (UPPER(t.symbol) = :sym OR UPPER(t.symbol) IN :raw_candidates OR UPPER(t.symbol) LIKE :like_sym OR (t.isin = :isin AND t.isin != ''))
-                                  AND t.trade_type = 'BUY'
-                                  AND t.trade_date >= :fdate
-                                  AND t.trade_date <= :tdate
-                            """),
-                            {
-                                "uid": user_id, "sym": symbol, "raw_candidates": tuple(raw_candidates),
-                                "like_sym": like_pattern, "isin": resolved_isin or "",
-                                "fdate": from_date or "2025-04-01", "tdate": to_date or "2026-03-31"
-                            }
-                        ).fetchall()
-                        for itxn in intra_consumed_txns:
-                            db.execute(text("UPDATE transactions SET price = :new_price WHERE id = :tid"), {"tid": itxn[0], "new_price": target_price})
-
-                    # 2. Clean up any unconsumed PL_Reconciliation_AutoAlign dummy buys for this symbol in this period to prevent phantom holdings
-                    db.execute(
-                        text("""
-                            DELETE FROM transactions 
-                            WHERE user_id = :uid 
-                              AND (UPPER(symbol) = :sym OR UPPER(symbol) IN :raw_candidates OR UPPER(symbol) LIKE :like_sym OR (isin = :isin AND isin != ''))
-                              AND source_file = 'PL_Reconciliation_AutoAlign'
-                              AND trade_type = 'BUY'
-                              AND (:fdate = '' OR trade_date >= :fdate)
-                              AND (:tdate = '' OR trade_date <= :tdate)
-                        """),
-                        {
-                            "uid": user_id, "sym": symbol, "raw_candidates": tuple(raw_candidates),
-                            "like_sym": like_pattern, "isin": resolved_isin or "",
-                            "fdate": from_date or "", "tdate": to_date or ""
-                        }
-                    )
-                    db.commit()
-
-                    actions.append({
-                        "symbol": symbol,
-                        "action_type": "SYNC_BUY_PRICE",
-                        "txn_id": chosen_txn.id,
-                        "old_price": old_price,
-                        "new_price": target_price,
-                        "quantity": float(chosen_txn.quantity or 0.0),
-                        "result": "UPDATED",
-                        "message": f"Updated purchase cost on consumed trade #{chosen_txn.id} ({symbol}, {chosen_txn.trade_date}) from ₹{old_price:,.2f} to ₹{target_price:,.2f}."
-                    })
-                else:
-                    # Fallback: create opening BUY on effective_b_date
-                    adj_qty = quantity if quantity > 0 else 1.0
-                    adj_price = round(target_price, 4) if target_price > 0 else (round(b_buy / adj_qty, 4) if adj_qty > 0 else 100.0)
-
-                    db.execute(
-                        text("""
-                            INSERT IGNORE INTO transactions
-                            (user_id, symbol, company_name, exchange, isin, segment,
-                             trade_date, quantity, price, trade_type,
-                             brokerage, tax_charges, broker, source_file, remarks, trade_id)
-                            VALUES (:uid, :sym, :comp, 'NSE', :isin, 'EQ',
-                                    :tdate, :qty, :price, 'BUY',
-                                    0, 0, :broker, 'PL_Reconciliation_AutoAlign', 'Opening Balance Cost Calibration', '')
-                        """),
-                        {
-                            "uid": user_id, "sym": symbol, "comp": symbol, "isin": final_isin,
-                            "tdate": effective_b_date, "qty": adj_qty, "price": adj_price, "broker": broker or "Manual"
-                        }
-                    )
-                    db.commit()
-                    actions.append({
-                        "symbol": symbol,
-                        "action_type": "CREATE_OPENING_BUY",
-                        "price": adj_price,
-                        "quantity": adj_qty,
-                        "trade_date": effective_b_date,
-                        "result": "CREATED",
-                        "message": f"Created active FY opening adjustment BUY for {adj_qty:g} {symbol} @ ₹{adj_price:,.2f} on {effective_b_date}."
-                    })
-
-
-            elif action_type in ("CREATE_MISSING_TRADE", "CREATE_TRADE"):
-                buy_val = float(corr.get("buy_val", corr.get("broker_buy_val", 0.0)) or 0.0)
-                sell_val = float(corr.get("sell_val", corr.get("broker_sell_val", 0.0)) or 0.0)
-                project_buy_val = float(corr.get("project_buy_val", corr.get("p_buy", 0.0)) or 0.0)
-                project_sell_val = float(corr.get("project_sell_val", corr.get("p_sell", 0.0)) or 0.0)
-                project_qty = float(corr.get("project_qty", corr.get("p_qty", 0.0)) or 0.0)
-
-                from_date_str = str(corr.get("from_date") or from_date or "").strip()
-                to_date_str = str(corr.get("to_date") or to_date or "").strip()
-                final_isin = isin or resolved_isin or ""
-
-                # Step 1: Idempotency cleanup for this symbol's previous auto-created adjustments in this FY
-                db.execute(
-                    text("""
-                        DELETE FROM transactions
-                        WHERE user_id = :uid
-                          AND (UPPER(symbol) = :sym OR UPPER(symbol) IN :raw_candidates OR UPPER(symbol) LIKE :like_sym OR (isin = :isin AND isin != ''))
-                          AND source_file = 'PL_Reconciliation_AutoAlign'
-                          AND trade_type = 'SELL'
-                          AND (:fdate = '' OR trade_date >= :fdate)
-                          AND (:tdate = '' OR trade_date <= :tdate)
-                    """),
-                    {
-                        "uid": user_id, "sym": symbol, "raw_candidates": tuple(raw_candidates),
-                        "like_sym": like_pattern, "isin": final_isin,
-                        "fdate": from_date_str, "tdate": to_date_str
-                    }
-                )
-                db.commit()
-
-                # Step 2: Determine missing quantity and amounts
-                if project_qty > 0 and quantity > (project_qty + 1e-4):
-                    eff_qty = round(quantity - project_qty, 4)
-                    eff_buy_val = max(0.0, buy_val - project_buy_val) if buy_val > project_buy_val else round(buy_val * (eff_qty / quantity), 2)
-                    eff_sell_val = max(0.0, sell_val - project_sell_val) if sell_val > project_sell_val else round(sell_val * (eff_qty / quantity), 2)
-                else:
-                    eff_qty = quantity
-                    eff_buy_val = buy_val
-                    eff_sell_val = sell_val
-
-                if eff_qty > 0 and eff_buy_val > 0:
-                    buy_price = round(eff_buy_val / eff_qty, 4)
-                elif buy_val == 0.0 or eff_buy_val == 0.0:
-                    # Explicit zero-cost basis (e.g. Rights Entitlements -RE or Bonus shares)
-                    buy_price = 0.0
-                else:
-                    buy_price = float(corr.get("buy_price", 0.0) or target_price)
-
-                sell_price = round(eff_sell_val / eff_qty, 4) if (eff_qty > 0 and eff_sell_val > 0) else float(corr.get("sell_price", 0.0) or 0.0)
-
-                # Step 3: Date Resolution (Corporate Actions -> Trade Date -> Period Date)
-                ca_date = None
-                try:
-                    ca_row = db.execute(
-                        text("""
-                            SELECT ex_date FROM corporate_actions
-                            WHERE (UPPER(symbol) = :sym OR isin = :isin)
-                              AND action_type = 'BUYBACK'
-                              AND (:fdate = '' OR ex_date >= :fdate)
-                              AND (:tdate = '' OR ex_date <= :tdate)
-                            ORDER BY ex_date DESC LIMIT 1
-                        """),
-                        {"sym": symbol, "isin": final_isin, "fdate": from_date_str, "tdate": to_date_str}
-                    ).first()
-                    if ca_row and ca_row[0]:
-                        ca_date = str(ca_row[0])
-                except Exception:
-                    pass
-
-                b_date = corr.get("buy_date") or from_date_str or (trade_date if trade_date and str(trade_date) <= "2025-04-30" else "2023-04-01")
-                s_date = corr.get("sell_date") or ca_date or to_date_str or (trade_date if trade_date and str(trade_date) >= "2023-04-01" else "2024-03-31")
-
-                # Step 4: Check existing portfolio holding as of s_date
-                holding_row = db.execute(
-                    text("""
-                        SELECT COALESCE(SUM(CASE WHEN trade_type IN ('BUY', 'TRANSFER_IN', 'DEMERGER_IN', 'SPLIT_IN', 'BONUS_IN') THEN quantity ELSE -quantity END), 0.0)
-                        FROM transactions
-                        WHERE user_id = :uid
-                          AND (UPPER(symbol) = :sym OR UPPER(symbol) IN :raw_candidates OR UPPER(symbol) LIKE :like_sym OR (isin = :isin AND isin != ''))
-                          AND trade_date <= :sdate
-                          AND source_file != 'PL_Reconciliation_AutoAlign'
-                    """),
-                    {
-                        "uid": user_id, "sym": symbol, "raw_candidates": tuple(raw_candidates),
-                        "like_sym": like_pattern, "isin": final_isin, "sdate": s_date
-                    }
-                ).first()
-                user_holding = float(holding_row[0] or 0.0) if holding_row else 0.0
-                deficit_buy_qty = round(eff_qty - max(0.0, user_holding), 4)
-
-                created_sub = []
-                # Only create BUY if user has a holding deficit!
-                if deficit_buy_qty > 0.001 and (buy_price > 0 or eff_buy_val == 0.0):
-                    db.execute(
-                        text("""
-                            INSERT IGNORE INTO transactions
-                            (user_id, symbol, company_name, exchange, isin, segment,
-                             trade_date, quantity, price, trade_type,
-                             brokerage, tax_charges, broker, source_file, remarks, trade_id)
-                            VALUES (:uid, :sym, :comp, 'NSE', :isin, 'EQ',
-                                    :tdate, :qty, :price, 'BUY',
-                                    0, 0, :broker, 'PL_Reconciliation_AutoAlign', 'Auto-created BUY deficit from Broker P&L Statement', '')
-                        """),
-                        {
-                            "uid": user_id, "sym": symbol, "comp": symbol, "isin": final_isin,
-                            "tdate": b_date, "qty": deficit_buy_qty, "price": buy_price, "broker": broker or "Manual"
-                        }
-                    )
-                    created_sub.append(f"BUY deficit {deficit_buy_qty:g} @ ₹{buy_price:,.2f}")
-
-                # Always create missing SELL (including ₹0.00 write-offs for delisted/extinguished/lapsed shares)
-                has_zero_sell_loss = (sell_price == 0.0 and (eff_buy_val > 0 or abs(float(corr.get("diff", 0.0) or 0.0)) > 0.01))
-                if eff_qty > 0 and (sell_price > 0 or has_zero_sell_loss):
-                    db.execute(
-                        text("""
-                            INSERT IGNORE INTO transactions
-                            (user_id, symbol, company_name, exchange, isin, segment,
-                             trade_date, quantity, price, trade_type,
-                             brokerage, tax_charges, broker, source_file, remarks, trade_id)
-                            VALUES (:uid, :sym, :comp, 'NSE', :isin, 'EQ',
-                                    :tdate, :qty, :price, 'SELL',
-                                    0, 0, :broker, 'PL_Reconciliation_AutoAlign', 'Auto-created missing SELL from broker statement (e.g. Buyback)', '')
-                        """),
-                        {
-                            "uid": user_id, "sym": symbol, "comp": symbol, "isin": final_isin,
-                            "tdate": s_date, "qty": eff_qty, "price": max(0.0, sell_price), "broker": broker or "Manual"
-                        }
-                    )
-                    created_sub.append(f"SELL {eff_qty:g} @ ₹{max(0.0, sell_price):,.2f}")
-
-                db.commit()
-                actions.append({
-                    "symbol": symbol,
-                    "action_type": "CREATE_MISSING_TRADE",
-                    "quantity": eff_qty,
-                    "result": "CREATED",
-                    "message": f"Created missing tradebook entries for {symbol}: " + " & ".join(created_sub) + "."
-                })
-
-            elif action_type in ("MAP_ALIAS", "MAP_SYMBOL"):
-                raw_sym = str(corr.get("raw_symbol", "")).strip().upper()
-                canon_sym = str(corr.get("canonical_symbol", symbol)).strip().upper()
-                if raw_sym and canon_sym and raw_sym != canon_sym:
-                    db.execute(
-                        text("""
-                            INSERT INTO symbol_normalisation (raw_symbol, canonical_symbol, last_used)
-                            VALUES (:raw, :canon, NOW())
-                            ON DUPLICATE KEY UPDATE canonical_symbol = :canon, last_used = NOW()
-                        """),
-                        {"raw": raw_sym, "canon": canon_sym}
-                    )
-                    if isin:
-                        db.execute(
-                            text("""
-                                INSERT INTO user_stock_symbol_mapping (user_id, isin, broker, symbol)
-                                VALUES (:uid, :isin, :broker, :sym)
-                                ON DUPLICATE KEY UPDATE isin = :isin, updated_at = NOW()
-                            """),
-                            {"uid": user_id, "isin": isin, "broker": broker, "sym": raw_sym}
-                        )
-                    db.commit()
-                    actions.append({
-                        "symbol": symbol,
-                        "action_type": "MAP_ALIAS",
-                        "result": "MAPPED",
-                        "message": f"Mapped scrip alias '{raw_sym}' ➔ '{canon_sym}'."
-                    })
-
-        # Recalculate derived FIFO engine if any equity changes were made
-        if any(a.get("result") in ("UPDATED", "CREATED", "MAPPED") and not a.get("action_type", "").endswith("_FNO_TRADE") for a in actions):
-            from backend.services.engine import recalculate_derived
-            recalculate_derived(user_id, db)
-            logger.info(f"[PL_Reconciliation] Applied {len(actions)} corrections and recalculated derived tables for user {user_id}")
-
-        # Rebuild F&O FIFO P&L if any F&O trades were added, calibrated, or removed
-        if any(a.get("action_type", "").endswith("_FNO_TRADE") for a in actions):
-            from backend.services.fno_dividend_adjustment_service import rebuild_fno_pnl_with_synthetic
-            rebuild_fno_pnl_with_synthetic(user_id, db)
-            logger.info(f"[PL_Reconciliation] Rebuilt F&O P&L with synthetic for user {user_id}")
-
-        return {
-            "status": "success" if not errors else ("partial" if actions else "error"),
-            "message": f"Applied {len(actions)} correction(s)" + (f"; {len(errors)} error(s)" if errors else ""),
-            "actions_taken": actions,
-            "errors": errors,
-        }
-
+                db.execute(text("""
+                    INSERT INTO fno_transactions
+                    (user_id, symbol, underlying, exchange, instrument_type, expiry_date, strike_price,
+                     trade_date, trade_type, quantity, price, brokerage, tax_charges, broker, source_file, remarks, trade_id)
+                    VALUES (:uid, :sym, :und, :exch, :itype, :exp, :strike,
+                            :exp, :tt, :q, :p, 0, 0, :brk, :src, 'Expiry close from broker statement (user-confirmed)', :tid)
+                """), {"uid": user_id, "sym": op["symbol"], "und": op["und"], "exch": op["exchange"], "itype": op["itype"], "exp": op["expiry"], "strike": op["strike"], "tt": op["trade_type"], "q": op["qty"], "p": op["price"], "brk": op["broker"], "src": _FNO_EXPIRY_SOURCE, "tid": _event_trade_id("RECON-X", user_id, op["und"], op["itype"], op["strike"], op["expiry"])})
+                fno_changed = True
+                actions.append({"symbol": op["label"], "action_type": "CLOSE_AT_EXPIRY", "result": "CREATED", "message": f"{op['trade_type']} {op['qty']:g} @ ₹{op['price']:,.4f} on expiry {op['expiry']}."})
+
+            elif k == "FNO_REMOVE":
+                res = db.execute(text(f"DELETE FROM fno_transactions WHERE {op['where']} AND source_file IN {_FNO_SYNTH_SQL}"), op["params"])
+                n = int(res.rowcount or 0)
+                fno_changed = fno_changed or n > 0
+                actions.append({"symbol": op["label"], "action_type": "REMOVE_SYNTHETIC_FNO_TRADE", "result": "REMOVED" if n else "NO_CHANGE", "message": f"Removed {n} reconciliation-created F&O row(s)."})
+
+        db.commit()
     except Exception as e:
         db.rollback()
-        logger.error(f"Error applying P&L corrections for user {user_id}: {e}", exc_info=True)
-        return {
-            "status": "error",
-            "message": f"Failed to apply P&L corrections: {str(e)}",
-            "actions_taken": actions,
-            "errors": errors + [str(e)],
-        }
+        logger.error(f"[PL_Reconciliation] apply failed for user {user_id}: {e}", exc_info=True)
+        return {"status": "error", "message": f"No changes were made: {e}", "actions_taken": [], "errors": [str(e)]}
+
+    # ── Rebuild once, after the commit ───────────────────────────────────────
+    try:
+        if eq_changed:
+            from backend.services.engine import recalculate_derived
+            recalculate_derived(user_id, db)
+        if fno_changed:
+            from backend.services.fno_dividend_adjustment_service import rebuild_fno_pnl_with_synthetic
+            rebuild_fno_pnl_with_synthetic(user_id, db)
+        try:
+            from backend.services.provisional_lots_service import refresh_if_active
+            refresh_if_active(user_id)
+        except Exception as pe:
+            logger.warning(f"[PL_Reconciliation] provisional refresh: {pe}")
+        return {"status": "success", "message": f"Applied {len(actions)} change(s).", "actions_taken": actions, "errors": []}
+    except Exception as e:
+        logger.error(f"[PL_Reconciliation] rebuild failed for user {user_id}: {e}", exc_info=True)
+        return {"status": "partial", "message": f"Changes saved, but the rebuild failed: {e}. Re-upload any file to rebuild.", "actions_taken": actions, "errors": [str(e)]}
+
+
+def apply_pl_corrections(user_id: int, broker: str, corrections: list[dict], db: Optional[Session] = None) -> dict:
+    if db is not None:
+        return _apply_pl_corrections_impl(user_id, broker, corrections, db)
+    db = SessionLocal()
+    try:
+        return _apply_pl_corrections_impl(user_id, broker, corrections, db)
     finally:
-        if close_db:
-            db.close()
+        db.close()
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# STEP 3 — ONE-CLICK "RESOLVE ALL PROVEN CAUSES" + ATOMIC BATCH UNDO
+# ═════════════════════════════════════════════════════════════════════════════
+
+_FNO_CA_ADJ_SOURCE = "3way_recon_ca_adj"
+
+
+def _resolve_proven_causes_impl(
+    user_id: int,
+    broker: str,
+    file_hash: str,
+    from_date: str,
+    to_date: str,
+    db: Session,
+) -> dict:
+    fhash = str(file_hash or "").strip()
+    if not fhash:
+        row_h = db.execute(text("""
+            SELECT file_hash, statement_from, statement_to
+            FROM broker_pnl_lots
+            WHERE user_id = :uid AND UPPER(broker) = UPPER(:brk)
+            ORDER BY id DESC LIMIT 1
+        """), {"uid": user_id, "brk": broker}).first()
+        if row_h:
+            fhash = str(row_h.file_hash or "")
+            if not from_date and row_h.statement_from:
+                from_date = str(row_h.statement_from)[:10]
+            if not to_date and row_h.statement_to:
+                to_date = str(row_h.statement_to)[:10]
+
+    if not fhash:
+        return {"status": "error", "message": "No stored broker P&L evidence found for this file. Upload the P&L report first.", "actions_taken": []}
+
+    eq_lots, eq_opening, fno_starred = _lot_evidence_for_hash(db, user_id, fhash)
+
+    batch_id = f"B{datetime.now().strftime('%Y%m%d%H%M%S')}-{hashlib.md5(f'{user_id}|{fhash}'.encode()).hexdigest()[:6]}"
+    actions: list[dict] = []
+    eq_changed = False
+    fno_changed = False
+
+    def _log_event(seg: str, etype: str, sym: str, isin: str, edate: str | None, qty: float, price: float, note: str):
+        db.execute(text("""
+            INSERT INTO position_events
+            (user_id, batch_id, broker, segment, event_type, symbol, isin, event_date, quantity, price, evidence_summary, status)
+            VALUES (:uid, :bid, :brk, :seg, :et, :sym, :isin, :ed, :q, :p, :note, 'ACTIVE')
+        """), {
+            "uid": user_id, "bid": batch_id, "brk": broker, "seg": seg, "et": etype,
+            "sym": sym[:150], "isin": (isin or "")[:20], "ed": edate or None,
+            "q": float(qty), "p": float(price), "note": note[:500],
+        })
+
+    try:
+        # 1. Equity lots proven by broker evidence (sold-in-period lots + Opening Position lots)
+        isin_by_scrip: dict[str, str] = {}
+        scrips: set[str] = set(eq_opening.keys())
+        for items in eq_lots.values():
+            for it in items:
+                if it["scrip"]:
+                    scrips.add(it["scrip"])
+                    if it["isin"]:
+                        isin_by_scrip[it["scrip"]] = it["isin"]
+
+        for scrip in sorted(scrips):
+            isin_s = isin_by_scrip.get(scrip, "")
+            lots_pool = eq_lots.get(isin_s) or eq_lots.get(scrip) or []
+            res = _evidence_missing_lots(
+                db, user_id, scrip, isin_s, [scrip], lots_pool,
+                eq_opening.get(scrip, []), from_date, to_date,
+            )
+            if not res["auto"]:
+                continue
+            t_sym, t_isin = res["symbol"], res["isin"]
+            added_this, added_qty = 0, 0.0
+            for idx, ml in enumerate(res["auto"]):
+                dup = db.execute(text("""
+                    SELECT id FROM transactions
+                    WHERE user_id = :uid AND symbol = :sym AND trade_date = :d AND trade_type = 'BUY'
+                      AND ABS(quantity - :q) < 0.001 AND ABS(price - :p) < 0.001
+                    LIMIT 1
+                """), {"uid": user_id, "sym": t_sym, "d": ml["date"], "q": ml["qty"], "p": ml["price"]}).first()
+                if dup:
+                    continue
+                cause = "STARRED_LOT" if ml["flag"] == "*" else ml["source"]
+                split_note = f"; split-unadjusted ÷{ml['split_mult']:g}" if ml.get("split_mult") else ""
+                note = f"BATCH={batch_id}|Proven {cause} from broker P&L ({ml['date']}{split_note})"
+                db.execute(text("""
+                    INSERT INTO transactions
+                    (user_id, symbol, company_name, exchange, isin, segment, trade_date, quantity, price,
+                     trade_type, brokerage, tax_charges, broker, source_file, remarks, trade_id)
+                    VALUES (:uid, :sym, :sym, 'NSE', :isin, 'EQ', :d, :q, :p,
+                            'BUY', 0, 0, :brk, :src, :rem, :tid)
+                """), {
+                    "uid": user_id, "sym": t_sym, "isin": t_isin, "d": ml["date"], "q": ml["qty"],
+                    "p": ml["price"], "brk": broker or "IIFL", "src": _EQ_EVENT_SOURCE, "rem": note,
+                    "tid": _event_trade_id("RECON-B", user_id, batch_id, t_sym, ml["date"], ml["qty"], ml["price"], idx),
+                })
+                _log_event("EQ", cause, t_sym, t_isin, ml["date"], ml["qty"], ml["price"], note)
+                added_this += 1
+                added_qty += ml["qty"]
+            if added_this:
+                eq_changed = True
+                actions.append({
+                    "symbol": scrip, "action_type": "EVIDENCE_LOTS", "result": "CREATED",
+                    "message": f"Added {added_this} broker-dated lot(s), {added_qty:g} shares.",
+                })
+
+        # 2. F&O starred ('*') corporate-action adjustments + unclosed expiry legs
+        fno_scrip_rows = db.execute(text("""
+            SELECT scrip, underlying, instrument_type, expiry_date, strike_price,
+                   quantity, buy_value, sell_value, buy_charges, sell_charges, total_pnl
+            FROM broker_pnl_lots
+            WHERE user_id = :uid AND file_hash = :h AND segment = 'FNO' AND record_type = 'SCRIP'
+        """), {"uid": user_id, "h": fhash}).fetchall()
+
+        for fs in fno_scrip_rows:
+            cname = str(fs.scrip or "").strip()
+            und = str(fs.underlying or "").strip().upper()
+            itype = _fno_itype(fs.instrument_type)
+            strike = 0.0 if itype == "FUT" else float(fs.strike_price or 0.0)
+            exp_iso = str(fs.expiry_date)[:10] if fs.expiry_date else ""
+            if not und or not exp_iso:
+                continue
+
+            b_adj_pnl = float(fs.total_pnl or 0.0) + float(fs.buy_charges or 0.0) + float(fs.sell_charges or 0.0)
+            proj_row = db.execute(text("""
+                SELECT COALESCE(SUM(gross_pnl), 0) AS p
+                FROM fno_pnl
+                WHERE user_id = :uid AND UPPER(underlying) = :und AND UPPER(instrument_type) = :itype
+                  AND ABS(COALESCE(strike_price, 0) - :strike) < 0.01 AND expiry_date = :exp
+            """), {"uid": user_id, "und": und, "itype": itype, "strike": strike, "exp": exp_iso}).first()
+            p_pnl = float(proj_row.p or 0.0) if proj_row else 0.0
+            if abs(b_adj_pnl - p_pnl) <= 200.0:
+                continue
+
+            s_lots = fno_starred.get(cname.upper()) or []
+            if s_lots:
+                grouped_legs: dict[tuple[str, str, float], float] = defaultdict(float)
+                for sl in s_lots:
+                    if sl.get("buy_flag") == "*" and sl.get("buy_date") and sl.get("buy_rate") is not None:
+                        grouped_legs[(sl["buy_date"], "BUY", float(sl["buy_rate"]))] += float(sl["quantity"] or 0.0)
+                    if sl.get("sell_flag") == "*" and sl.get("sell_date") and sl.get("sell_rate") is not None:
+                        grouped_legs[(sl["sell_date"], "SELL", float(sl["sell_rate"]))] += float(sl["quantity"] or 0.0)
+
+                ref_row = db.execute(text("""
+                    SELECT symbol, exchange, broker FROM fno_transactions
+                    WHERE user_id = :uid AND UPPER(underlying) = :und AND UPPER(instrument_type) = :itype
+                      AND ABS(COALESCE(strike_price, 0) - :strike) < 0.01 AND expiry_date = :exp
+                      AND (source_file IS NULL OR source_file != :adj_src)
+                    LIMIT 1
+                """), {"uid": user_id, "und": und, "itype": itype, "strike": strike, "exp": exp_iso, "adj_src": _FNO_CA_ADJ_SOURCE}).first()
+                if ref_row:
+                    adj_added = 0
+                    for (ldate, ltype, lprice), lqty in sorted(grouped_legs.items()):
+                        if lqty <= 0.001:
+                            continue
+                        dup_adj = db.execute(text("""
+                            SELECT id FROM fno_transactions
+                            WHERE user_id = :uid AND UPPER(underlying) = :und AND UPPER(instrument_type) = :itype
+                              AND ABS(COALESCE(strike_price, 0) - :strike) < 0.01 AND expiry_date = :exp
+                              AND trade_date = :td AND trade_type = :tt AND source_file = :src
+                            LIMIT 1
+                        """), {"uid": user_id, "und": und, "itype": itype, "strike": strike, "exp": exp_iso, "td": ldate, "tt": ltype, "src": _FNO_CA_ADJ_SOURCE}).first()
+                        if dup_adj:
+                            continue
+                        note = f"BATCH={batch_id}|F&O CA adjustment (*) from broker P&L"
+                        db.execute(text("""
+                            INSERT INTO fno_transactions
+                            (user_id, symbol, underlying, exchange, instrument_type, expiry_date, strike_price,
+                             trade_date, trade_type, quantity, price, brokerage, tax_charges, broker, source_file, remarks, trade_id)
+                            VALUES (:uid, :sym, :und, :exch, :itype, :exp, :strike,
+                                    :td, :tt, :q, :p, 0, 0, :brk, :src, :rem, :tid)
+                        """), {
+                            "uid": user_id, "sym": ref_row.symbol, "und": und, "exch": ref_row.exchange or "NSE",
+                            "itype": itype, "exp": exp_iso, "strike": strike,
+                            "td": ldate, "tt": ltype, "q": round(lqty, 4), "p": round(lprice, 4),
+                            "brk": ref_row.broker or broker, "src": _FNO_CA_ADJ_SOURCE, "rem": note,
+                            "tid": _event_trade_id("RECON-FA", user_id, batch_id, cname, ldate, ltype, lqty, lprice),
+                        })
+                        _log_event("FNO", "FNO_CA_ADJUSTMENT", cname, "", ldate, lqty, lprice, note)
+                        adj_added += 1
+                    if adj_added:
+                        fno_changed = True
+                        actions.append({
+                            "symbol": cname, "action_type": "FNO_CA_ADJUSTMENT", "result": "CREATED",
+                            "message": f"Added {adj_added} broker-marked (*) F&O adjustment leg(s).",
+                        })
+                continue
+
+            op_exp, exp_err = _plan_fno_action(db, user_id, "CLOSE_AT_EXPIRY", {
+                "symbol": cname, "underlying": und, "instrument_type": itype, "strike": strike,
+                "expiry": exp_iso, "broker_qty": float(fs.quantity or 0.0),
+                "broker_buy_val": float(fs.buy_value or 0.0) - float(fs.buy_charges or 0.0),
+                "broker_sell_val": float(fs.sell_value or 0.0) + float(fs.sell_charges or 0.0),
+            }, broker)
+            if op_exp and not exp_err:
+                exists_exp = db.execute(text("""
+                    SELECT id FROM fno_transactions
+                    WHERE user_id = :uid AND UPPER(underlying) = :und AND UPPER(instrument_type) = :itype
+                      AND ABS(COALESCE(strike_price, 0) - :strike) < 0.01 AND expiry_date = :exp
+                      AND source_file = :src
+                    LIMIT 1
+                """), {"uid": user_id, "und": und, "itype": itype, "strike": strike, "exp": exp_iso, "src": _FNO_EXPIRY_SOURCE}).first()
+                if not exists_exp:
+                    note = f"BATCH={batch_id}|Expiry close from broker statement"
+                    db.execute(text("""
+                        INSERT INTO fno_transactions
+                        (user_id, symbol, underlying, exchange, instrument_type, expiry_date, strike_price,
+                         trade_date, trade_type, quantity, price, brokerage, tax_charges, broker, source_file, remarks, trade_id)
+                        VALUES (:uid, :sym, :und, :exch, :itype, :exp, :strike,
+                                :exp, :tt, :q, :p, 0, 0, :brk, :src, :rem, :tid)
+                    """), {
+                        "uid": user_id, "sym": op_exp["symbol"], "und": und, "exch": op_exp["exchange"],
+                        "itype": itype, "exp": exp_iso, "strike": strike, "tt": op_exp["trade_type"],
+                        "q": op_exp["qty"], "p": op_exp["price"], "brk": op_exp["broker"],
+                        "src": _FNO_EXPIRY_SOURCE, "rem": note,
+                        "tid": _event_trade_id("RECON-X", user_id, und, itype, strike, exp_iso),
+                    })
+                    _log_event("FNO", "FNO_EXPIRY_CLOSE", cname, "", exp_iso, op_exp["qty"], op_exp["price"], note)
+                    fno_changed = True
+                    actions.append({
+                        "symbol": cname, "action_type": "FNO_EXPIRY_CLOSE", "result": "CREATED",
+                        "message": f"{op_exp['trade_type']} {op_exp['qty']:g} @ ₹{op_exp['price']:,.4f} on {exp_iso}.",
+                    })
+
+        db.commit()
+    except Exception as e:
+        db.rollback()
+        logger.error(f"[PL_Reconciliation] resolve_proven_causes failed for user {user_id}: {e}", exc_info=True)
+        return {"status": "error", "message": f"Failed to resolve proven causes: {e}", "actions_taken": []}
+
+    if not actions:
+        return {"status": "success", "message": "No new proven causes found to apply automatically.", "actions_taken": [], "batch_id": ""}
+
+    try:
+        if eq_changed:
+            from backend.services.engine import recalculate_derived
+            recalculate_derived(user_id, db)
+        if fno_changed:
+            from backend.services.fno_dividend_adjustment_service import rebuild_fno_pnl_with_synthetic
+            rebuild_fno_pnl_with_synthetic(user_id, db)
+        try:
+            from backend.services.provisional_lots_service import refresh_if_active
+            refresh_if_active(user_id)
+        except Exception as pe:
+            logger.warning(f"[PL_Reconciliation] provisional refresh: {pe}")
+        return {
+            "status": "success",
+            "message": f"Resolved {len(actions)} proven cause(s) in batch {batch_id}.",
+            "actions_taken": actions,
+            "batch_id": batch_id,
+        }
+    except Exception as e:
+        logger.error(f"[PL_Reconciliation] rebuild after batch {batch_id} failed: {e}", exc_info=True)
+        return {"status": "partial", "message": f"Saved batch {batch_id}, but rebuild failed: {e}", "actions_taken": actions, "batch_id": batch_id}
+
+
+def resolve_proven_causes(
+    user_id: int,
+    broker: str,
+    file_hash: str = "",
+    from_date: str = "",
+    to_date: str = "",
+    db: Optional[Session] = None,
+) -> dict:
+    if db is not None:
+        return _resolve_proven_causes_impl(user_id, broker, file_hash, from_date, to_date, db)
+    db = SessionLocal()
+    try:
+        return _resolve_proven_causes_impl(user_id, broker, file_hash, from_date, to_date, db)
+    finally:
+        db.close()
+
+
+def _undo_recon_batch_impl(user_id: int, batch_id: str, db: Session) -> dict:
+    bid = str(batch_id or "").strip() or _get_latest_active_batch(db, user_id)
+    if not bid:
+        return {"status": "error", "message": "No active reconciliation batch found to undo."}
+
+    pat = f"BATCH={bid}|%"
+    try:
+        r_eq = db.execute(text("""
+            DELETE FROM transactions
+            WHERE user_id = :uid AND source_file IN (:src, :psrc) AND remarks LIKE :pat
+        """), {"uid": user_id, "src": _EQ_EVENT_SOURCE, "psrc": "PL_Reconciliation_Provisional", "pat": pat})
+        r_fno = db.execute(text("""
+            DELETE FROM fno_transactions
+            WHERE user_id = :uid AND source_file IN (:s1, :s2) AND remarks LIKE :pat
+        """), {"uid": user_id, "s1": _FNO_EXPIRY_SOURCE, "s2": _FNO_CA_ADJ_SOURCE, "pat": pat})
+        r_ev = db.execute(text("""
+            UPDATE position_events SET status = 'UNDONE'
+            WHERE user_id = :uid AND batch_id = :bid AND status = 'ACTIVE'
+        """), {"uid": user_id, "bid": bid})
+        db.commit()
+    except Exception as e:
+        db.rollback()
+        logger.error(f"[PL_Reconciliation] undo_recon_batch failed for user {user_id}: {e}", exc_info=True)
+        return {"status": "error", "message": f"Undo failed: {e}"}
+
+    eq_del = int(r_eq.rowcount or 0)
+    fno_del = int(r_fno.rowcount or 0)
+    ev_cnt = int(r_ev.rowcount or 0)
+    try:
+        if eq_del > 0:
+            from backend.services.engine import recalculate_derived
+            recalculate_derived(user_id, db)
+        if fno_del > 0:
+            from backend.services.fno_dividend_adjustment_service import rebuild_fno_pnl_with_synthetic
+            rebuild_fno_pnl_with_synthetic(user_id, db)
+    except Exception as e:
+        logger.warning(f"[PL_Reconciliation] rebuild after undo {bid} warning: {e}")
+
+    return {
+        "status": "success",
+        "message": f"Undid batch {bid} ({ev_cnt} event(s), removed {eq_del} equity / {fno_del} F&O row(s)).",
+        "batch_id": bid,
+    }
+
+
+def undo_recon_batch(user_id: int, batch_id: str = "", db: Optional[Session] = None) -> dict:
+    if db is not None:
+        return _undo_recon_batch_impl(user_id, batch_id, db)
+    db = SessionLocal()
+    try:
+        return _undo_recon_batch_impl(user_id, batch_id, db)
+    finally:
+        db.close()

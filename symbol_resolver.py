@@ -245,9 +245,10 @@ def get_canonical(symbol: str) -> str:
     if stripped and stripped != sym and stripped in cache:
         cache[sym] = cache[stripped]
         return cache[stripped]
-    # 3. Strip broker suffix (_RE / -RE / #) and retry
-    base = _RE_SUFFIX.sub("", sym).strip()
-    base = _SUFFIX_STRIP.sub("", base).strip()
+    # 3. Strip exchange/hash suffix (_EQ / -EQ / _NSE / -NSE / _BSE / -BSE / #) and retry.
+    #    Never strip _RE / -RE: Rights Entitlements (e.g. UPL-RE) are distinct
+    #    securities with their own ISIN and must not collapse onto the parent stock.
+    base = _SUFFIX_STRIP.sub("", sym).strip()
     base = _HASH_SUFFIX.sub("", base).strip()
     if base and base != sym:
         if base in cache:
@@ -279,7 +280,7 @@ def get_canonical(symbol: str) -> str:
                 if can:
                     cache[sym] = can
                     return can
-        # Try base (without _RE/-RE)
+        # Try base (without exchange/hash suffix)
         if base and base != sym:
             isin = resolve_isin(base)
             if isin:
@@ -287,7 +288,7 @@ def get_canonical(symbol: str) -> str:
                 if can:
                     cache[sym] = can
                     return can
-            # Try base_stripped (without legal suffix and without _RE/-RE)
+            # Try base_stripped (without legal suffix and without exchange/hash suffix)
             if base_stripped and base_stripped != sym:
                 isin = resolve_isin(base_stripped)
                 if isin:
@@ -314,18 +315,17 @@ def get_canonical(symbol: str) -> str:
     except Exception as e:
         logger.info(f"[SymbolResolver] NSE equity master lookup skipped: {e}")
 
-    # 5. NSE fallback (live API, last resort before returning raw symbol)
-    nse_canon = _try_nse_resolve(sym)
-    if nse_canon:
-        cache[sym] = nse_canon
-        return nse_canon
-    
-    # If we stripped _RE, also try NSE on the base
-    if base and base != sym:
-        nse_canon = _try_nse_resolve(base)
+    # 5. NSE fallback (live API, last resort before returning raw symbol; skip for Rights Entitlements)
+    if not _RE_SUFFIX.search(sym):
+        nse_canon = _try_nse_resolve(sym)
         if nse_canon:
             cache[sym] = nse_canon
             return nse_canon
+        if base and base != sym and not _RE_SUFFIX.search(base):
+            nse_canon = _try_nse_resolve(base)
+            if nse_canon:
+                cache[sym] = nse_canon
+                return nse_canon
     # 6. Final fallback
     clean = stripped if stripped else sym
     cache[sym] = clean

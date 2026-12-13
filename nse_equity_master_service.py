@@ -215,6 +215,14 @@ def get_stats() -> dict:
 
 
 _STOP_WORDS = {"OF", "AND", "THE", "IN", "AT", "A", "AN", "FOR", "&", "LTD", "LIMITED"}
+_ABBR_MAP = {
+    "INTL": "INTERNATIONAL",
+    "FIN": "FINANCE",
+    "HLDG": "HOLDING",
+    "HLDGS": "HOLDINGS",
+    "IND": "INDUSTRIES",
+    "ENGG": "ENGINEERING",
+}
 
 
 def _normalize_for_match(s: str) -> str:
@@ -222,8 +230,8 @@ def _normalize_for_match(s: str) -> str:
     s = re.sub(r'\.(?=\s|$)', '', s)     # trailing periods
     s = s.replace("&", " ")
     s = re.sub(r"\s+(LTD\.?|LIMITED|PVT\.?|PRIVATE|CORP\.?)$", "", s)
-    s = re.sub(r"\s+", " ", s).strip()
-    return s
+    words = [_ABBR_MAP.get(w, w) for w in s.split()]
+    return re.sub(r"\s+", " ", " ".join(words)).strip()
 
 
 def _strip_symbol_noise(s: str) -> str:
@@ -361,20 +369,26 @@ def query_isin_by_company(company: str) -> tuple[str, str]:
             """)
         ).fetchall()
         if candidates:
-            def _overlap_score(cand_name: str) -> int:
-                cand_norm = _normalize_for_match(cand_name)
-                cand_words = set(cand_norm.split())
-                return len(set(sig_words) & cand_words)
+            sig_set = set(sig_words)
 
-            ranked = sorted(candidates, key=lambda c: -_overlap_score(c.company_name))
+            def _cand_sig(cand_name: str) -> set[str]:
+                return {w for w in _normalize_for_match(cand_name).split() if len(w) >= 3 and w not in _STOP_WORDS}
+
+            def _overlap_metrics(cand_name: str) -> tuple[int, float]:
+                csig = _cand_sig(cand_name)
+                hit = len(sig_set & csig)
+                ratio = (hit / len(csig)) if csig else 0.0
+                return hit, ratio
+
+            ranked = sorted(candidates, key=lambda c: _overlap_metrics(c.company_name), reverse=True)
             best = ranked[0]
-            score = _overlap_score(best.company_name)
-            # Require at least 2 overlapping words (or all of them, if only 1
-            # significant word exists) to avoid noisy single-word matches.
-            min_required = min(2, len(sig_words))
-            if score >= min_required:
+            score, cand_ratio = _overlap_metrics(best.company_name)
+            # Require at least 75% of query words (min 2, or 1 if 1 sig word) AND >=60% of candidate's significant words
+            # so generic overlaps like "ICICI PRUDENTIAL" -> "ICICI PRUDENTIAL AMC" or "INDIA FINANCE" -> "LAXMI INDIA FINANCE" are rejected.
+            min_required = 1 if len(sig_set) == 1 else max(2, (len(sig_set) * 3 + 3) // 4)
+            if score >= min_required and cand_ratio >= 0.60:
                 logger.info(
-                    f"[NseEquityMaster] fuzzy company match (ranked, score={score}): "
+                    f"[NseEquityMaster] fuzzy company match (ranked, score={score}/{len(sig_set)}, ratio={cand_ratio:.2f}): "
                     f"'{company}' → '{best.company_name}' ({best.symbol}, {best.isin})"
                 )
                 return best.isin.strip().upper(), best.symbol.strip().upper()

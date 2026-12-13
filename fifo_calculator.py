@@ -84,7 +84,7 @@ def enrich_transactions_with_fifo(transactions: list[dict]) -> list[dict]:
                         buy_lots.pop(0)
                         
                 if rem_sell_qty > 0:
-                    delivery_pnl += (day_avg_sell_price - 0.0) * rem_sell_qty
+                    pass  # no buy lot: no P&L booked (matches engine.recalculate_derived)
                     
             # Calculate EOD state
             current_qty = sum(l['qty'] for l in buy_lots)

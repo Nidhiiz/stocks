@@ -794,12 +794,13 @@ def _resolve_isin(raw_sym: str, company: str = "") -> tuple[str, str]:
 
     # ── Step 1: ScripMaster DB — exact match ──────────────────────────────────
     try:
-        from backend.services.scrip_master_db import is_db_populated, query_isin
+        from backend.services.scrip_master_db import classify_instrument, is_db_populated, query_isin
 
+        is_rights = classify_instrument(s, "", company) == "RIGHTS"
         if is_db_populated():
             # Try raw symbol first
             isin = query_isin(s)
-            if not isin:
+            if not isin and not is_rights:
                 # Try canonical form of raw symbol
                 from backend.services.symbol_resolver import get_canonical
 
@@ -807,10 +808,14 @@ def _resolve_isin(raw_sym: str, company: str = "") -> tuple[str, str]:
                 if can and can != s:
                     isin = query_isin(can)
             # Also try company name as a symbol (works for e.g. "RELIANCE INDUSTRIES")
-            if not isin and company and len(company.strip()) > 4:
+            if not isin and not is_rights and company and len(company.strip()) > 4:
                 isin = query_isin(company.strip().upper())
             if isin:
                 return isin, _ticker(isin)
+        if is_rights:
+            # Rights Entitlements (-RE) are distinct securities; never fuzzy-match them
+            # to the parent company's equity ISIN.
+            return "", ""
     except Exception as e:
         logger.error(f"[StockMaster] Step1 DB exact error: {e}", exc_info=True)
 
@@ -1044,7 +1049,8 @@ def auto_populate(user_id: int) -> dict:
 
         def _resolve_one(item):
             raw_sym, company, broker, file_isin = item
-            canonical_sym = get_canonical(raw_sym)
+            is_rights = classify_instrument(raw_sym, file_isin, company) == "RIGHTS"
+            canonical_sym = raw_sym.strip().upper() if is_rights else get_canonical(raw_sym)
             isin = ""
             resolved_canonical = ""
 
@@ -1054,6 +1060,8 @@ def auto_populate(user_id: int) -> dict:
                 best_canonical = _ticker_from_isin(isin)
                 if best_canonical:
                     canonical_sym = best_canonical
+                elif is_rights:
+                    canonical_sym = raw_sym.strip().upper()
             else:
                 # 2. Fall back to external DB & API resolution stack
                 try:
@@ -1074,7 +1082,7 @@ def auto_populate(user_id: int) -> dict:
                     canonical_sym = resolved_canonical
 
             fno_avail, lot_sz = (False, 0)
-            if isin:
+            if isin and not is_rights:
                 fno_avail, lot_sz = _resolve_fno(canonical_sym)
 
             return {

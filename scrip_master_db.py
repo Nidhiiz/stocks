@@ -201,7 +201,8 @@ _BOND_NAME_KEYWORDS: frozenset[str] = frozenset({
 })
 
 _RIGHTS_PATTERNS: tuple[str, ...] = (
-    "-RE",          # e.g. "BHARTIARTLRE"
+    "-RE",          # e.g. "UPL-RE"
+    "_RE",          # e.g. "UPL_RE"
     " RE-",         # space-separated rights entitlement
     "RIGHTS ENTITLEMENT",
     " RIGHTS ",
@@ -750,20 +751,21 @@ def query_isin(symbol: str) -> str:
         if row and row.isin:
             return row.isin.strip().upper()
 
-        sd_stripped = s.split("_")[0]
-        row = db.execute(
-            text("""
-                SELECT isin FROM scrip_master_cache
-                WHERE UPPER(SUBSTRING_INDEX(scrip_data, '_', 1)) = :sym
-                  AND exch = 'N' AND exch_type = 'C'
-                  AND series = 'EQ'
-                  AND isin IS NOT NULL AND isin != ''
-                LIMIT 1
-            """),
-            {"sym": sd_stripped}
-        ).first()
-        if row and row.isin:
-            return row.isin.strip().upper()
+        if not s.endswith(("_RE", "-RE")):
+            sd_stripped = s.split("_")[0]
+            row = db.execute(
+                text("""
+                    SELECT isin FROM scrip_master_cache
+                    WHERE UPPER(SUBSTRING_INDEX(scrip_data, '_', 1)) = :sym
+                      AND exch = 'N' AND exch_type = 'C'
+                      AND series = 'EQ'
+                      AND isin IS NOT NULL AND isin != ''
+                    LIMIT 1
+                """),
+                {"sym": sd_stripped}
+            ).first()
+            if row and row.isin:
+                return row.isin.strip().upper()
 
         BOND_SERIES = ("N2", "N3", "N4", "N5", "N6", "N7", "N8", "N9",
                        "NE", "NF", "ND", "NC", "NB", "NA", "GB", "GS",

@@ -159,14 +159,61 @@ def _apply_split(state, multiplier, event_date):
 
 
 # ---------- data loaders ----------
+def _load_isin_maps(db, user_id: int) -> tuple[dict[str, str], dict[str, str], dict[str, str]]:
+    """Build case-insensitive user symbol map, current NSE ISIN map, and old->current ISIN successor map."""
+    mapping_rows = db.execute(
+        text("SELECT symbol, isin FROM user_stock_symbol_mapping WHERE user_id = :uid AND isin IS NOT NULL AND isin != ''"),
+        {"uid": user_id},
+    ).fetchall()
+    symbol_isin_map = {str(r.symbol).strip().upper(): str(r.isin).strip().upper() for r in mapping_rows}
+
+    _canon_sets = defaultdict(set)
+    try:
+        for r in db.execute(text("""
+            SELECT canonical_symbol, isin FROM stock_master_mapping
+            WHERE canonical_symbol IS NOT NULL AND canonical_symbol != ''
+              AND isin IS NOT NULL AND isin != ''
+        """)).fetchall():
+            _canon_sets[str(r.canonical_symbol).strip().upper()].add(str(r.isin).strip().upper())
+    except Exception:
+        pass
+    canonical_isin_map = {s: next(iter(v)) for s, v in _canon_sets.items() if len(v) == 1}
+
+    current_isin_by_symbol: dict[str, str] = {}
+    try:
+        for r in db.execute(text("""
+            SELECT symbol, isin, series FROM nse_equity_master
+            WHERE symbol IS NOT NULL AND symbol != '' AND isin IS NOT NULL AND isin != ''
+        """)).fetchall():
+            s, i = str(r.symbol).strip().upper(), str(r.isin).strip().upper()
+            if s not in current_isin_by_symbol or str(r.series or "").strip().upper() == "EQ":
+                current_isin_by_symbol[s] = i
+    except Exception:
+        pass
+
+    def _cur(sym_u: str) -> str:
+        return current_isin_by_symbol.get(sym_u) or canonical_isin_map.get(sym_u, "")
+
+    isin_successor: dict[str, str] = {}
+    try:
+        for ca in db.execute(text("""
+            SELECT symbol, isin FROM corporate_actions
+            WHERE user_id = :uid AND action_type IN ('SPLIT', 'BONUS')
+        """), {"uid": user_id}).fetchall():
+            old = str(getattr(ca, "isin", "") or "").strip().upper()
+            cur = _cur(str(ca.symbol or "").strip().upper())
+            if old and cur and old != cur:
+                isin_successor[old] = cur
+    except Exception:
+        pass
+
+    return symbol_isin_map, {**canonical_isin_map, **current_isin_by_symbol}, isin_successor
+
+
 def _load_transactions(user_id: int, as_of_date: str | None = None) -> list[dict]:
     db = SessionLocal()
     try:
-        mapping_rows = db.execute(
-            text("SELECT symbol, isin FROM user_stock_symbol_mapping WHERE user_id = :uid AND isin IS NOT NULL AND isin != ''"),
-            {"uid": user_id},
-        ).fetchall()
-        symbol_isin_map = {r.symbol: r.isin for r in mapping_rows}
+        symbol_isin_map, current_isin_map, isin_successor = _load_isin_maps(db, user_id)
 
         query = """SELECT id, trade_date, symbol, company_name, exchange, segment,
                           isin, trade_type, quantity, price
@@ -183,9 +230,11 @@ def _load_transactions(user_id: int, as_of_date: str | None = None) -> list[dict
         results = []
         for r in rows:
             d = dict(r._mapping)
-            mapped_isin = symbol_isin_map.get(d.get("symbol", ""))
-            if mapped_isin:
-                d["isin"] = mapped_isin
+            sym_u = str(d.get("symbol") or "").strip().upper()
+            raw_i = str(d.get("isin") or "").strip().upper()
+            resolved = raw_i or symbol_isin_map.get(sym_u, "") or current_isin_map.get(sym_u, "")
+            if resolved:
+                d["isin"] = isin_successor.get(resolved, resolved)
             results.append(d)
         return results
     finally:
@@ -195,6 +244,7 @@ def _load_transactions(user_id: int, as_of_date: str | None = None) -> list[dict
 def _load_corporate_actions(user_id: int, as_of_date: str | None = None) -> list[dict]:
     db = SessionLocal()
     try:
+        _, current_isin_map, isin_successor = _load_isin_maps(db, user_id)
         query = """SELECT symbol, isin, company_name, action_type, ex_date,
                       action_details, target_isin, target_symbol, cost_split_pct
                FROM corporate_actions
@@ -207,7 +257,16 @@ def _load_corporate_actions(user_id: int, as_of_date: str | None = None) -> list
         query += " ORDER BY ex_date ASC, id ASC"
 
         rows = db.execute(text(query), params).fetchall()
-        return [dict(r._mapping) for r in rows]
+        out = []
+        for r in rows:
+            d = dict(r._mapping)
+            ca_i = str(d.get("isin") or "").strip().upper()
+            ca_s = str(d.get("symbol") or "").strip().upper()
+            mapped = isin_successor.get(ca_i, ca_i) or current_isin_map.get(ca_s, "")
+            if mapped:
+                d["isin"] = mapped
+            out.append(d)
+        return out
     finally:
         db.close()
 

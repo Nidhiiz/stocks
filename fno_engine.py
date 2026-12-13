@@ -94,11 +94,11 @@ def process_fno_file(uploaded_file, user_id: int, broker: str, original_filename
 
         db.execute(
             text("""
-                INSERT INTO processed_files (user_id, filename, records_added, file_type)
-                VALUES (:uid, :fn, :rec, 'FNO')
-                ON DUPLICATE KEY UPDATE records_added = :rec
+                INSERT INTO processed_files (user_id, filename, records_added, file_type, file_content)
+                VALUES (:uid, :fn, :rec, 'FNO', :content)
+                ON DUPLICATE KEY UPDATE records_added = :rec, file_content = :content
             """),
-            {"uid": user_id, "fn": filename, "rec": inserted},
+            {"uid": user_id, "fn": filename, "rec": inserted, "content": file_bytes},
         )
         db.commit()
 
@@ -139,19 +139,9 @@ def process_fno_file(uploaded_file, user_id: int, broker: str, original_filename
             )
         db.commit()
 
-        # ----- 3. NEW: Backfill past pending adjustments before P&L rebuild -----
+        # ----- 3. Automatic dividend-adjustment backfill disabled -----
+        # Its synthetic rows never offset the real position and were added silently on every upload.
         backfill_summary = {"auto_applied": 0, "user_uploaded": 0}
-        try:
-            from backend.services.fno_dividend_adjustment_service import backfill_past_adjustments
-            backfill_summary = backfill_past_adjustments(user_id, db)
-            logger.info(
-                f"[FNO Upload] Backfill result for user {user_id}: "
-                f"auto_applied={backfill_summary['auto_applied']} "
-                f"user_uploaded={backfill_summary['user_uploaded']}"
-            )
-        except Exception as bf_err:
-            # Non-fatal — log and continue with normal rebuild
-            logger.error(f"[FNO Upload] backfill_past_adjustments error: {bf_err}", exc_info=True)
 
         # ----- 4. Rebuild F&O P&L (with synthetic merge) ----------------------
         try:
