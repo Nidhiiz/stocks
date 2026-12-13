@@ -85,6 +85,9 @@ async def upload_holdings(
         buf.name = file.filename
         broker_holdings = await asyncio.to_thread(parse, buf, broker)
 
+        from backend.services.provisional_lots_service import store_holding_snapshot
+        snap = await asyncio.to_thread(store_holding_snapshot, user_id, broker, file_bytes, file.filename, broker_holdings)
+
         # Extract statement as_of_date from parsed broker holdings
         as_of_date = next((h.get("as_of_date") for h in broker_holdings if h.get("as_of_date")), None)
 
@@ -97,6 +100,7 @@ async def upload_holdings(
             "broker_detected": broker,
             "file_name": file.filename,
             "as_of_date": as_of_date,
+            "snapshot": snap,
             "date_check": diff.get("date_check"),
             "diff": diff,
         }

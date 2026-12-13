@@ -14,6 +14,7 @@ import io
 import re
 import logging
 import pandas as pd
+from backend.parsers.date_utils import to_iso_date
 
 logger = logging.getLogger(__name__)
 
@@ -255,6 +256,10 @@ def _map_pl_columns(vals: list[str], is_fno: bool = False) -> dict:
         if any(k in v for k in sym_keys):
             if "sym" not in col_map or "contract" in v or "symbol" in v or "scrip name" in v or "company name" in v:
                 col_map["sym"] = c_idx
+        elif "charge" in v and "buy" in v:
+            col_map["buy_chg"] = c_idx
+        elif "charge" in v and "sell" in v:
+            col_map["sell_chg"] = c_idx
         elif any(k in v for k in ("qty", "quantity")) and "open" not in v and "net qty" not in v:
             if "qty" not in col_map or v in ("qty", "quantity", "buy qty", "sell qty", "sold qty", "traded qty"):
                 col_map["qty"] = c_idx
@@ -270,29 +275,34 @@ def _map_pl_columns(vals: list[str], is_fno: bool = False) -> dict:
         elif any(k in v for k in ("sell rate", "sell price", "sell avg", "avg sell")):
             if "sell_rate" not in col_map:
                 col_map["sell_rate"] = c_idx
-        elif "short term" in v or "stcg" in v:
+        elif ("short term" in v or "stcg" in v) and "tax" not in v:
             if "st" not in col_map or "gain" in v or "p&l" in v or "pnl" in v or "pl" in v:
                 col_map["st"] = c_idx
-        elif "long term" in v or "ltcg" in v:
+        elif ("long term" in v or "ltcg" in v) and "tax" not in v:
             if "lt" not in col_map or "gain" in v or "p&l" in v or "pnl" in v or "pl" in v:
                 col_map["lt"] = c_idx
         elif "brought fwd" in v or "brought forward" in v:
             col_map["bf"] = c_idx
         elif "intraday" in v or "speculative" in v:
             col_map["intra"] = c_idx
+        elif "buyback" in v or "buy back" in v:
+            col_map["buyback"] = c_idx
         elif "isin" in v:
             col_map["isin"] = c_idx
         elif "segment" in v or "exchange" in v:
             if "seg" not in col_map:
                 col_map["seg"] = c_idx
         elif (
-            "unrealized" not in v
-            and "unrealised" not in v
-            and "pct" not in v
-            and "%" not in v
-            and any(k in v for k in _PNL_HEADER_KEYWORDS)
+            v == "total"
+            or (
+                "unrealized" not in v
+                and "unrealised" not in v
+                and "pct" not in v
+                and "%" not in v
+                and any(k in v for k in _PNL_HEADER_KEYWORDS)
+            )
         ):
-            if "total" not in col_map or "realized" in v or "realised" in v or "net p" in v or "booked" in v:
+            if "total" not in col_map or v == "total" or "realized p" in v or "realised p" in v or "net p" in v or "booked" in v:
                 col_map["total"] = c_idx
     if "buy_val" in col_map:
         col_map["buy"] = col_map["buy_val"]
@@ -303,6 +313,60 @@ def _map_pl_columns(vals: list[str], is_fno: bool = False) -> dict:
     elif "sell_rate" in col_map:
         col_map["sell"] = col_map["sell_rate"]
     return col_map
+
+
+_SUBHEADER_TOKENS = ("short term", "long term", "intraday", "buyback", "buy back", "brought forward", "brought fwd", "stcg", "ltcg")
+
+
+def _find_pl_header(df_raw: pd.DataFrame, is_fno: bool = False) -> tuple[int | None, dict, str, int]:
+    """
+    Locate header row(s) and column map. Handles 2-row merged headers
+    (e.g. 5paisa .xls 'Realized Gain/Loss' over 'Short Term | Long Term | Intraday | BuyBack').
+    Returns (header_idx, col_map, initial_section_term, start_row).
+    """
+    section_term = "Combined"
+    sym_banners = ("contract", "scrip name", "symbol", "underlying", "instrument") if is_fno else ("scrip name", "company", "symbol", "scrip", "particulars", "stock")
+    num_keys = ("qty", "buy", "sell", "total", "bf", "intra") if is_fno else ("qty", "buy", "sell", "total", "st", "lt", "intra")
+
+    def _merge_if_two_row(idx: int, vals: list[str], base_map: dict) -> tuple[dict, int]:
+        sym_col = base_map.get("sym", 0)
+        if idx + 1 < len(df_raw):
+            next_vals = [str(v).strip().lower() for v in df_raw.iloc[idx + 1]]
+            next_sym = next_vals[sym_col] if sym_col < len(next_vals) else ""
+            next_str = " ".join(v for v in next_vals if v not in ("", "nan", "none", "null"))
+            if next_sym in ("", "nan", "none", "null") and any(tok in next_str for tok in _SUBHEADER_TOKENS):
+                merged = list(vals)
+                for c_idx in range(min(len(merged), len(next_vals))):
+                    nv = next_vals[c_idx]
+                    if nv not in ("", "nan", "none", "null"):
+                        merged[c_idx] = nv
+                if len(next_vals) > len(merged):
+                    merged.extend(next_vals[len(merged):])
+                return _map_pl_columns(merged, is_fno=is_fno), idx + 2
+        return base_map, idx + 1
+
+    for i, row in df_raw.iterrows():
+        vals = [str(v).strip().lower() for v in row]
+        row_str = " ".join(vals)
+        if not is_fno:
+            sec_hint = _detect_section_term_hint(row_str)
+            if sec_hint and not any(k in row_str for k in ("qty", "quantity", "buy", "sell")):
+                section_term = sec_hint
+        if any(k in row_str for k in sym_banners):
+            cand_map = _map_pl_columns(vals, is_fno=is_fno)
+            if "sym" in cand_map and any(k in cand_map for k in num_keys):
+                merged_map, start_row = _merge_if_two_row(i, vals, cand_map)
+                return i, merged_map, section_term, start_row
+
+    for i, row in df_raw.iterrows():
+        vals = [str(v).strip().lower() for v in row]
+        row_str = " ".join(vals)
+        if any(k in row_str for k in sym_banners):
+            cand_map = _map_pl_columns(vals, is_fno=is_fno)
+            merged_map, start_row = _merge_if_two_row(i, vals, cand_map)
+            return i, merged_map, section_term, start_row
+
+    return None, {}, section_term, 10
 
 
 def _detect_section_term_hint(row_str: str) -> str | None:
@@ -325,35 +389,8 @@ def parse_equity(df_raw: pd.DataFrame, default_term: str = "Combined") -> tuple[
     if df_raw is None or df_raw.empty:
         return [], {}
 
-    header_idx = None
-    col_map: dict = {}
-    section_term = default_term
-
-    for i, row in df_raw.iterrows():
-        vals = [str(v).strip().lower() for v in row]
-        row_str = " ".join(vals)
-        if header_idx is None:
-            sec_hint = _detect_section_term_hint(row_str)
-            if sec_hint and not any(k in row_str for k in ("qty", "quantity", "buy", "sell")):
-                section_term = sec_hint
-        if any(k in row_str for k in ["scrip name", "company", "symbol", "scrip", "particulars", "stock"]):
-            cand_map = _map_pl_columns(vals, is_fno=False)
-            if "sym" in cand_map and any(k in cand_map for k in ("qty", "buy", "sell", "total", "st", "lt")):
-                header_idx = i
-                col_map = cand_map
-                break
-
-    if header_idx is None:
-        # Fallback to first row containing scrip/symbol keywords
-        for i, row in df_raw.iterrows():
-            vals = [str(v).strip().lower() for v in row]
-            row_str = " ".join(vals)
-            if any(k in row_str for k in ["scrip name", "company", "symbol", "scrip", "particulars", "stock"]):
-                header_idx = i
-                col_map = _map_pl_columns(vals, is_fno=False)
-                break
-
-    start_row = (header_idx + 1) if header_idx is not None else 10
+    _, col_map, sec_found, start_row = _find_pl_header(df_raw, is_fno=False)
+    section_term = sec_found if sec_found != "Combined" else default_term
     rows = []
     totals = {"qty": 0.0, "buy_value": 0.0, "sell_value": 0.0, "short_term": 0.0, "long_term": 0.0, "intraday": 0.0, "total": 0.0}
     grand_total_seen = False
@@ -440,11 +477,21 @@ def parse_equity(df_raw: pd.DataFrame, default_term: str = "Combined") -> tuple[
         st_val = _sf(row.iloc[st_col]) if st_col is not None and len(row) > st_col else 0.0
         lt_val = _sf(row.iloc[lt_col]) if lt_col is not None and len(row) > lt_col else 0.0
         intra_val = _sf(row.iloc[intra_col]) if intra_col is not None and len(row) > intra_col else 0.0
+        bb_col = col_map.get("buyback")
+        bb_val = _sf(row.iloc[bb_col]) if bb_col is not None and len(row) > bb_col else 0.0
+        bch_col = col_map.get("buy_chg")
+        sch_col = col_map.get("sell_chg")
+        buy_chg = _sf(row.iloc[bch_col]) if bch_col is not None and len(row) > bch_col else 0.0
+        sell_chg = _sf(row.iloc[sch_col]) if sch_col is not None and len(row) > sch_col else 0.0
 
         if tot_col is not None and len(row) > tot_col:
             tot_pnl = _sf(row.iloc[tot_col])
-        elif st_col is not None or lt_col is not None or intra_col is not None:
-            tot_pnl = st_val + lt_val + intra_val
+            if bb_col is not None and bb_val != 0:
+                # 5paisa row Total omits BuyBack even though Grand Total and (Sell - Buy) include it
+                if abs(tot_pnl - (st_val + lt_val + intra_val)) <= 0.05 and abs((s_val - b_val) - (tot_pnl + bb_val)) <= 5.0:
+                    tot_pnl = round(tot_pnl + bb_val, 2)
+        elif st_col is not None or lt_col is not None or intra_col is not None or bb_col is not None:
+            tot_pnl = st_val + lt_val + intra_val + bb_val
         else:
             tot_pnl = s_val - b_val
 
@@ -481,6 +528,8 @@ def parse_equity(df_raw: pd.DataFrame, default_term: str = "Combined") -> tuple[
             "long_term_pnl":  lt_val,
             "intraday_pnl":   intra_val,
             "total_pnl":      tot_pnl,
+            "buy_charges":    buy_chg,
+            "sell_charges":   sell_chg,
             "term":           term_type,
         })
 
@@ -652,29 +701,7 @@ def parse_fno(df_raw: pd.DataFrame, is_shared_sheet: bool = False) -> tuple[list
     if df_raw is None or df_raw.empty:
         return [], {}
 
-    header_idx = None
-    col_map: dict = {}
-
-    for i, row in df_raw.iterrows():
-        vals = [str(v).strip().lower() for v in row]
-        row_str = " ".join(vals)
-        if any(k in row_str for k in ["contract", "scrip name", "symbol", "underlying", "instrument"]):
-            cand_map = _map_pl_columns(vals, is_fno=True)
-            if "sym" in cand_map and any(k in cand_map for k in ("qty", "buy", "sell", "total", "bf", "intra")):
-                header_idx = i
-                col_map = cand_map
-                break
-
-    if header_idx is None:
-        for i, row in df_raw.iterrows():
-            vals = [str(v).strip().lower() for v in row]
-            row_str = " ".join(vals)
-            if any(k in row_str for k in ["contract", "scrip name", "symbol", "underlying", "instrument"]):
-                header_idx = i
-                col_map = _map_pl_columns(vals, is_fno=True)
-                break
-
-    start_row = (header_idx + 1) if header_idx is not None else 10
+    _, col_map, _, start_row = _find_pl_header(df_raw, is_fno=True)
     rows = []
     totals = {"qty": 0.0, "buy_value": 0.0, "sell_value": 0.0, "brought_fwd": 0.0, "intraday": 0.0, "total": 0.0}
     grand_total_seen = False
@@ -752,6 +779,10 @@ def parse_fno(df_raw: pd.DataFrame, is_shared_sheet: bool = False) -> tuple[list
         lt_val = _sf(row.iloc[lt_col]) if lt_col is not None and len(row) > lt_col else 0.0
         bf_val = _sf(row.iloc[bf_col]) if bf_col is not None and len(row) > bf_col else 0.0
         intra_val = _sf(row.iloc[intra_col]) if intra_col is not None and len(row) > intra_col else 0.0
+        bch_col = col_map.get("buy_chg")
+        sch_col = col_map.get("sell_chg")
+        buy_chg = _sf(row.iloc[bch_col]) if bch_col is not None and len(row) > bch_col else 0.0
+        sell_chg = _sf(row.iloc[sch_col]) if sch_col is not None and len(row) > sch_col else 0.0
 
         if tot_col is not None and len(row) > tot_col:
             tot_pnl = _sf(row.iloc[tot_col])
@@ -770,6 +801,8 @@ def parse_fno(df_raw: pd.DataFrame, is_shared_sheet: bool = False) -> tuple[list
             "qty":             qty_val,
             "buy_value":       b_val,
             "sell_value":      s_val,
+            "buy_charges":     buy_chg,
+            "sell_charges":    sell_chg,
             "brought_fwd_pnl": bf_val,
             "intraday_pnl":    intra_val,
             "total_pnl":       tot_pnl,
@@ -782,6 +815,158 @@ def parse_fno(df_raw: pd.DataFrame, is_shared_sheet: bool = False) -> tuple[list
         totals["total"] = sum(r["total_pnl"] for r in rows)
 
     return rows, totals
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Lot-level evidence (IIFL PnlRealizedNew / PnlFoRealizedNew and any report
+# that prints Buy Date / Sell Date per lot, plus the 'Opening Position' block)
+# ─────────────────────────────────────────────────────────────────────────────
+_LOT_HEADER_MAP = {
+    "scrip name": "sym",
+    "isin": "isin",
+    "qty": "qty",
+    "buy qty": "buy_qty",
+    "sell qty": "sell_qty",
+    "buy date": "buy_date",
+    "buy avg rate": "buy_rate",
+    "buy charges": "buy_chg",
+    "buy value": "buy_val",
+    "sell date": "sell_date",
+    "sell avg rate": "sell_rate",
+    "sell charges": "sell_chg",
+    "sell value": "sell_val",
+    "long term pl": "lt",
+    "short term pl": "st",
+    "intraday pl": "intra",
+    "total pl": "total",
+}
+_OPENING_HEADER_MAP = {
+    "scrip name": "sym",
+    "date": "buy_date",
+    "qty": "qty",
+    "buy avg rate": "buy_rate",
+    "buy value": "buy_val",
+}
+_FNO_SHEET_PATTERNS = ["fno", "f&o", "fo", "futures", "options", "derivatives", "pnlforealizednew"]
+
+
+def _norm_hdr(v) -> str:
+    return re.sub(r"\s+", " ", str(v if v is not None else "").strip().lower())
+
+
+def _date_and_flag(v) -> tuple[str | None, str]:
+    """'12/06/2026 *' -> ('2026-06-12', '*'); datetime cells handled too."""
+    if v is None:
+        return None, ""
+    if not isinstance(v, str):
+        return to_iso_date(v), ""
+    s = v.strip()
+    if not s or s.lower() in ("nan", "none"):
+        return None, ""
+    flag = "*" if "*" in s else ""
+    return to_iso_date(s.replace("*", "").strip(), dayfirst=True), flag
+
+
+def _expiry_iso(raw) -> str | None:
+    s = str(raw or "").strip()
+    return to_iso_date(s) if re.search(r"\d{4}", s) else None  # '26APR' (no year) is not a date
+
+
+def extract_lot_evidence(sheets: dict[str, pd.DataFrame]) -> list[dict]:
+    out: list[dict] = []
+    for sheet_idx, (sheet_name, df) in enumerate(sheets.items()):
+        is_fno = _sheet_matches_patterns(sheet_name.strip().lower(), _FNO_SHEET_PATTERNS)
+        mode, cmap = None, {}
+        cur_scrip, cur_isin = "", ""
+
+        for pos in range(len(df)):
+            row = df.iloc[pos]
+            vals = [_norm_hdr(v) for v in row]
+            joined = " ".join(v for v in vals if v and v != "nan")
+            if not joined:
+                continue
+
+            if "opening position" in joined and len(joined) <= 40:
+                mode, cmap, cur_scrip, cur_isin = "OPENING_WAIT", {}, "", ""
+                continue
+
+            if "scrip name" in vals:
+                if "buy date" in vals and "sell date" in vals:
+                    cmap = {_LOT_HEADER_MAP[v]: i for i, v in enumerate(vals) if v in _LOT_HEADER_MAP}
+                    mode, cur_scrip, cur_isin = "MAIN", "", ""
+                    continue
+                if mode in ("OPENING_WAIT", "OPENING") and "date" in vals and "buy avg rate" in vals:
+                    cmap = {_OPENING_HEADER_MAP[v]: i for i, v in enumerate(vals) if v in _OPENING_HEADER_MAP}
+                    mode, cur_scrip, cur_isin = "OPENING", "", ""
+                    continue
+
+            if mode not in ("MAIN", "OPENING") or "sym" not in cmap:
+                continue
+
+            def cell(key):
+                i = cmap.get(key)
+                return row.iloc[i] if i is not None and i < len(row) else None
+
+            sym_raw = str(cell("sym") if cell("sym") is not None else "").strip()
+            if sym_raw.lower() in ("nan", "none"):
+                sym_raw = ""
+
+            if sym_raw:
+                low = sym_raw.lower()
+                if low.startswith("grand total") or low.startswith("regards"):
+                    mode = None
+                    continue
+                cur_scrip = sym_raw  # scrip / contract summary row
+                isin_v = str(cell("isin") or "").strip().upper()
+                cur_isin = isin_v if re.match(r"^IN[A-Z0-9]{10}$", isin_v) else ""
+                continue
+
+            if not cur_scrip:
+                continue
+
+            bdate, bflag = _date_and_flag(cell("buy_date"))
+            sdate, sflag = _date_and_flag(cell("sell_date")) if mode == "MAIN" else (None, "")
+            if not bdate and not sdate:
+                continue  # charges lines, blanks
+
+            qty = _sf(cell("qty")) or _sf(cell("buy_qty")) or _sf(cell("sell_qty"))
+            rec = {
+                "record_type": "OPENING" if mode == "OPENING" else "LOT",
+                "segment": "FNO" if is_fno else "EQ",
+                "scrip": cur_scrip,
+                "isin": cur_isin,
+                "quantity": qty,
+                "buy_date": bdate,
+                "buy_flag": bflag,
+                "buy_rate": _sf(cell("buy_rate")) if "buy_rate" in cmap else None,
+                "buy_charges": _sf(cell("buy_chg")),
+                "buy_value": _sf(cell("buy_val")) if "buy_val" in cmap else None,
+                "sell_date": sdate,
+                "sell_flag": sflag,
+                "sell_rate": _sf(cell("sell_rate")) if "sell_rate" in cmap else None,
+                "sell_charges": _sf(cell("sell_chg")),
+                "sell_value": _sf(cell("sell_val")) if "sell_val" in cmap else None,
+                "st_pnl": _sf(cell("st")),
+                "lt_pnl": _sf(cell("lt")),
+                "intraday_pnl": _sf(cell("intra")),
+                "total_pnl": _sf(cell("total")),
+                "row_no": sheet_idx * 1_000_000 + pos,
+            }
+            if rec["total_pnl"] == 0 and (rec["st_pnl"] or rec["lt_pnl"] or rec["intraday_pnl"]):
+                rec["total_pnl"] = rec["st_pnl"] + rec["lt_pnl"] + rec["intraday_pnl"]
+
+            if is_fno:
+                c = _parse_contract(cur_scrip)
+                rec.update({
+                    "underlying": c.get("symbol", ""),
+                    "instrument_type": c.get("instrument_type", ""),
+                    "expiry_date": _expiry_iso(c.get("expiry")),
+                    "strike_price": c.get("strike", 0.0),
+                })
+
+            out.append(rec)
+
+    return out
 
 
 def parse(file, broker: str = "5paisa", segment: str = "ALL") -> dict:
@@ -853,6 +1038,12 @@ def parse(file, broker: str = "5paisa", segment: str = "ALL") -> dict:
             s_oth, _ = parse_fno(df_fno_oth)
             detected_other_fno.extend(s_oth)
 
+    try:
+        lots = extract_lot_evidence(sheets)
+    except Exception as e:
+        logger.warning(f"[PL Report] lot evidence extraction failed: {e}")
+        lots = []
+
     return {
         "report_date_range": date_range,
         "broker": broker,
@@ -861,6 +1052,7 @@ def parse(file, broker: str = "5paisa", segment: str = "ALL") -> dict:
         "fno": fno_rows,
         "eq_totals": eq_totals,
         "fno_totals": fno_totals,
+        "lots": lots,
         "detected_other_eq_count": len(detected_other_eq),
         "detected_other_fno_count": len(detected_other_fno),
     }

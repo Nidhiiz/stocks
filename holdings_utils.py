@@ -6,6 +6,7 @@ Common helpers for holding statement parsers (5paisa, IIFL, Zerodha).
 import re
 from datetime import datetime, date
 import pandas as pd
+from backend.parsers.date_utils import to_iso_date
 
 
 def extract_statement_date(df_raw: pd.DataFrame | None = None, filename: str = "") -> str:
@@ -18,12 +19,16 @@ def extract_statement_date(df_raw: pd.DataFrame | None = None, filename: str = "
         max_rows = min(30, len(df_raw))
         for i in range(max_rows):
             row = df_raw.iloc[i]
-            # Check cell by cell for datetime / date / Timestamp
+            row_str = " ".join(str(v).lower() for v in row.dropna())
+            has_kw = any(k in row_str for k in ("as on", "date", "statement", "holding", "report"))
+            # Check cell by cell for datetime / date / Timestamp (or Excel serial on 'as on' row)
             for cell in row:
-                if isinstance(cell, (datetime, date, pd.Timestamp)):
-                    row_str = " ".join(str(v).lower() for v in row.dropna())
-                    if any(k in row_str for k in ("as on", "date", "statement", "holding", "report")):
-                        return cell.strftime("%Y-%m-%d")
+                if has_kw and isinstance(cell, (datetime, date, pd.Timestamp)):
+                    return cell.strftime("%Y-%m-%d")
+                if "as on" in row_str and isinstance(cell, (int, float)) and not isinstance(cell, bool):
+                    iso = to_iso_date(cell)
+                    if iso:
+                        return iso
 
             line = " ".join(str(v) for v in row.dropna())
             # Match YYYY-MM-DD

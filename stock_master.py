@@ -93,23 +93,40 @@ def link_symbol_bulk(request: BulkMappingRequest, db: Session = Depends(get_db))
 
 @router.post("/stock-master/link")
 def link_symbol(
-    user_id: int, raw_symbol: str, broker: str, isin: str, db: Session = Depends(get_db)
+    user_id: int,
+    raw_symbol: str,
+    broker: str,
+    isin: str,
+    canonical_symbol: str = "",
+    db: Session = Depends(get_db),
 ):
-    # 1. Ensure the ISIN exists in stock_master_mapping (if not, insert minimal row)
+    raw_clean = str(raw_symbol or "").strip().upper()
+    isin_clean = str(isin or "").strip().upper()
+    req_canon = str(canonical_symbol or "").strip().upper()
+
+    # 1. Ensure the ISIN exists in stock_master_mapping (and update canonical if edited)
     existing = db.execute(
-        text("SELECT isin, canonical_symbol FROM stock_master_mapping WHERE isin=:isin"), {"isin": isin}
+        text("SELECT isin, canonical_symbol FROM stock_master_mapping WHERE isin=:isin"),
+        {"isin": isin_clean},
     ).first()
-    
-    canon = raw_symbol
+
     if not existing:
+        canon = req_canon or raw_clean
         db.execute(
             text(
                 "INSERT INTO stock_master_mapping (isin, standard_name, canonical_symbol, fno_available, lot_size) VALUES (:isin, :name, :can, 0, 0)"
             ),
-            {"isin": isin, "name": raw_symbol, "can": raw_symbol},
+            {"isin": isin_clean, "name": raw_clean, "can": canon},
         )
     else:
-        canon = existing.canonical_symbol
+        canon = req_canon or str(existing.canonical_symbol or raw_clean).strip().upper()
+        if req_canon and req_canon != str(existing.canonical_symbol or "").strip().upper():
+            db.execute(
+                text(
+                    "UPDATE stock_master_mapping SET canonical_symbol = :can, updated_at = NOW() WHERE isin = :isin"
+                ),
+                {"can": canon, "isin": isin_clean},
+            )
 
     # 1.5. Populate the global symbol_normalisation table so ALL users benefit
     db.execute(
@@ -118,7 +135,7 @@ def link_symbol(
             VALUES (:raw, :canon)
             ON DUPLICATE KEY UPDATE canonical_symbol = :canon
         """),
-        {"raw": raw_symbol, "canon": canon}
+        {"raw": raw_clean, "canon": canon}
     )
 
     # 2. Create the per-user-broker mapping
@@ -128,7 +145,7 @@ def link_symbol(
             VALUES (:uid, :isin, :br, :sym)
             ON DUPLICATE KEY UPDATE isin = VALUES(isin)
         """),
-        {"uid": user_id, "isin": isin, "br": broker, "sym": raw_symbol},
+        {"uid": user_id, "isin": isin_clean, "br": broker, "sym": raw_symbol},
     )
 
     # 3. Mark old unmatched_symbols entry as resolved if exists (optional)
@@ -136,7 +153,7 @@ def link_symbol(
         text(
             "UPDATE unmatched_symbols SET resolved=1, resolved_isin=:isin WHERE user_id=:uid AND raw_symbol=:sym AND broker=:br"
         ),
-        {"uid": user_id, "sym": raw_symbol, "br": broker, "isin": isin},
+        {"uid": user_id, "sym": raw_symbol, "br": broker, "isin": isin_clean},
     )
 
     # 4. Synchronize transactions and pnl tables for this user & symbol
@@ -146,7 +163,7 @@ def link_symbol(
             SET isin = :isin
             WHERE user_id = :uid AND UPPER(symbol) = UPPER(:sym)
         """),
-        {"uid": user_id, "sym": raw_symbol, "isin": isin},
+        {"uid": user_id, "sym": raw_symbol, "isin": isin_clean},
     )
     db.execute(
         text("""
@@ -154,7 +171,7 @@ def link_symbol(
             SET isin = :isin
             WHERE user_id = :uid AND UPPER(symbol) = UPPER(:sym)
         """),
-        {"uid": user_id, "sym": raw_symbol, "isin": isin},
+        {"uid": user_id, "sym": raw_symbol, "isin": isin_clean},
     )
     # 5. Non-destructively refresh auto-synced wishlist canonical/ISIN metadata & scrip cache
     try:
@@ -169,17 +186,27 @@ def link_symbol(
                     updated_at = NOW()
                 WHERE user_id = :uid AND UPPER(symbol) = UPPER(:sym)
             """),
-            {"uid": user_id, "sym": raw_symbol, "isin": isin, "canon": canon},
+            {"uid": user_id, "sym": raw_symbol, "isin": isin_clean, "canon": canon},
         )
     except Exception:
         pass
     db.commit()
     try:
+        from backend.services.symbol_resolver import reload_cache
+        reload_cache()
+    except Exception:
+        pass
+    try:
         from backend.routers.impact_router import clear_scrip_code_cache
         clear_scrip_code_cache([raw_symbol, canon])
     except Exception:
         pass
-    return {"message": f"Linked {raw_symbol} to {isin}"}
+    try:
+        from backend.services.engine import recalculate_derived
+        recalculate_derived(user_id, db)
+    except Exception:
+        pass
+    return {"message": f"Linked {raw_symbol} to {isin_clean} ({canon})"}
 
 
 class RenameRequest(BaseModel):

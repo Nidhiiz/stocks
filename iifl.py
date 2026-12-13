@@ -1,18 +1,35 @@
 """
-IIFL Trade Listing Parser — v2 (Fixed)
-=======================================
-IIFL format quirks fixed:
-  - Buy Qty > 0  → BUY  |  Sell Qty > 0 → SELL (same row can have both)
-  - Segment: NSECASH/BSECASH=EQ, NSEFNO/BSEFNO=FNO
-  - FNO symbol encoded as: NAME_CE/PE_STRIKE_EXPIRY
-  - Date is DD/MM/YYYY format → dayfirst=True required (was missing = wrong dates)
-  - Net Qty = 0 rows with both buy=0 & sell=0 → skip (closing/summary rows)
+IIFL Trade Listing Parser — equity rows, v3
 
-No corporate action rows exist in IIFL format (they handle it separately),
-but OffMarket rows may appear — handled like 5paisa.
+v3 changes:
+  • price = Buy/Sell Net Rate when IIFL_USE_NET_RATE is True. IIFL's own P&L
+    is computed on net rates (market rate ± brokerage), e.g. PNB 109.02 / 113.98.
+    The market rate is kept in remarks as MKT=...
+  • brokerage stored as the total for the trade (IIFL shows it per share).
+  • dates via date_utils; deterministic trade_id.
 """
-import pandas as pd
+import hashlib
 import io
+from collections import Counter
+
+import pandas as pd
+
+from backend.parsers.date_utils import to_iso_date
+
+IIFL_USE_NET_RATE = True
+
+
+def _sf(val, default=0.0) -> float:
+    try:
+        v = str(val).replace(",", "").strip()
+        return float(v) if v not in ("", "nan", "None") else default
+    except Exception:
+        return default
+
+
+def _trade_id(prefix: str, parts: tuple, occurrence: int) -> str:
+    raw = "|".join(str(p) for p in parts) + f"|{occurrence}"
+    return f"{prefix}-{hashlib.md5(raw.encode()).hexdigest()[:20]}"
 
 
 def parse(file, broker: str = "IIFL") -> list[dict]:
@@ -22,16 +39,13 @@ def parse(file, broker: str = "IIFL") -> list[dict]:
     df_raw = None
     for engine in ("xlrd", "openpyxl"):
         try:
-            df_raw = pd.read_excel(
-                io.BytesIO(file_bytes), sheet_name=0, header=None, engine=engine
-            )
+            df_raw = pd.read_excel(io.BytesIO(file_bytes), sheet_name=0, header=None, engine=engine)
             break
         except Exception:
             continue
     if df_raw is None:
         raise ValueError("Could not open IIFL file")
 
-    # Find header row
     hdr = None
     for i, row in df_raw.iterrows():
         vals = [str(v).strip() for v in row]
@@ -42,88 +56,54 @@ def parse(file, broker: str = "IIFL") -> list[dict]:
         raise ValueError("Header row not found in IIFL file")
 
     df = df_raw.iloc[hdr:].reset_index(drop=True)
-    raw_cols = list(df.iloc[0])
-
-    # Build unique column names
     seen, cols = {}, []
-    for c in raw_cols:
+    for c in list(df.iloc[0]):
         label = str(c).strip() if str(c) not in ("nan", "None") else "_blank_"
         seen[label] = seen.get(label, -1) + 1
         cols.append(f"{label}_{seen[label]}" if seen[label] > 0 else label)
     df.columns = cols
-    df = df.iloc[1:].reset_index(drop=True)
-    df = df.dropna(how="all")
+    df = df.iloc[1:].reset_index(drop=True).dropna(how="all")
 
-    def sf(val, default=0.0):
-        try:
-            v = str(val).strip()
-            return float(v) if v not in ("", "nan", "None") else default
-        except Exception:
-            return default
-
+    occurrences: Counter = Counter()
     results = []
     for _, row in df.iterrows():
         exch_raw = str(row.get("Exchange", "")).strip()
         if not exch_raw or exch_raw.lower() in ("nan", "exchange"):
             continue
-
-        exup = exch_raw.upper()   # ← define exup FIRST
-
-        # Skip F&O rows — they belong in the FNO parser
+        exup = exch_raw.upper()
         if "FNO" in exup or "FO" in exup:
-            continue
+            continue  # F&O rows → iifl_fno.py
 
-        # Now we safely know it's an equity row
-        segment = "EQ"
         clean_exch = "NSE" if "NSE" in exup else ("BSE" if "BSE" in exup else exch_raw)
-        
-        # Fix: dayfirst=True for DD/MM/YYYY format in IIFL
-        try:
-            trade_date = pd.to_datetime(
-                row.get("Trade Date"), dayfirst=True
-            ).strftime("%Y-%m-%d")
-        except Exception:
+        trade_date = to_iso_date(row.get("Trade Date"))
+        if not trade_date:
             continue
 
         name = str(row.get("Name", "")).strip()
         code = str(row.get("Code", "")).strip()
         symbol = name if name and name.lower() != "nan" else code
 
-        if segment == "FNO":
-            opt_type = str(row.get("Option Type", "")).strip()
-            strike   = sf(row.get("Strike Price", 0))
-            expiry   = str(row.get("Expiry Date", "")).strip()
-            if opt_type and opt_type not in ("nan", "  ", ""):
-                symbol = f"{symbol}_{opt_type}_{int(strike)}_{expiry[:7]}"
-
-        buy_qty  = sf(row.get("Buy Qty", 0))
-        buy_rate = sf(row.get("Buy Market Rate", 0))
-        buy_brok = sf(row.get("Buy Brokerage", 0))
-        sell_qty  = sf(row.get("Sell Qty", 0))
-        sell_rate = sf(row.get("Sell Market Rate", 0))
-        sell_brok = sf(row.get("Sell Brokerage", 0))
-
-        # Skip pure summary/zero rows
+        buy_qty, sell_qty = _sf(row.get("Buy Qty", 0)), _sf(row.get("Sell Qty", 0))
         if buy_qty <= 0 and sell_qty <= 0:
             continue
 
-        trade_id = str(row.get("Trade ID", "")).strip()
-        if trade_id.lower() in ("nan", "none"):
-            trade_id = ""
+        buy_mkt, buy_net = _sf(row.get("Buy Market Rate", 0)), _sf(row.get("Buy Net Rate", 0))
+        sell_mkt, sell_net = _sf(row.get("Sell Market Rate", 0)), _sf(row.get("Sell Net Rate", 0))
+        buy_brok_unit, sell_brok_unit = _sf(row.get("Buy Brokerage", 0)), _sf(row.get("Sell Brokerage", 0))
 
-        base = dict(
-            symbol=symbol, company_name=symbol,
-            exchange=clean_exch, isin="", segment=segment,
-            trade_date=trade_date, broker=broker, source_file=fname,
-            tax_charges=0.0, remarks="", trade_id=trade_id,
-        )
+        buy_price = buy_net if (IIFL_USE_NET_RATE and buy_net > 0) else buy_mkt
+        sell_price = sell_net if (IIFL_USE_NET_RATE and sell_net > 0) else sell_mkt
 
-        if buy_qty > 0 and buy_rate > 0:
-            results.append({**base, "quantity": buy_qty, "price": buy_rate,
-                            "trade_type": "BUY", "brokerage": buy_brok})
+        base = dict(symbol=symbol, company_name=symbol, exchange=clean_exch, isin="", segment="EQ", trade_date=trade_date, broker=broker, source_file=fname, tax_charges=0.0)
 
-        if sell_qty > 0 and sell_rate > 0:
-            results.append({**base, "quantity": sell_qty, "price": sell_rate,
-                            "trade_type": "SELL", "brokerage": sell_brok})
+        if buy_qty > 0 and buy_price > 0:
+            key = (trade_date, symbol.upper(), "BUY", buy_qty, buy_price)
+            occurrences[key] += 1
+            results.append({**base, "quantity": buy_qty, "price": buy_price, "trade_type": "BUY", "brokerage": round(buy_brok_unit * buy_qty, 4), "remarks": f"MKT={buy_mkt:g}", "trade_id": _trade_id("IIE", key, occurrences[key])})
+
+        if sell_qty > 0 and sell_price > 0:
+            key = (trade_date, symbol.upper(), "SELL", sell_qty, sell_price)
+            occurrences[key] += 1
+            results.append({**base, "quantity": sell_qty, "price": sell_price, "trade_type": "SELL", "brokerage": round(sell_brok_unit * sell_qty, 4), "remarks": f"MKT={sell_mkt:g}", "trade_id": _trade_id("IIE", key, occurrences[key])})
 
     return results

@@ -199,13 +199,11 @@ def parse(file, broker: str = "Zerodha") -> list[dict]:
     df = df.rename(columns=col_map)
 
     # NOTE: "qty_long_term" is a tax-lot classification (shares held >1 year),
-    # NOT a separate holding bucket. It overlaps with qty_available /
-    # qty_pledged_*, so it must NOT be summed into the total quantity or it
-    # will double-count shares. It is still captured separately below as
-    # metadata for LTCG/STCG tracking.
+    # NOT a separate holding bucket. Likewise "qty_discrepant" is already included
+    # inside "qty_available" (verified on ALACRIHS: 2000 available, 2000 discrepant = 2000 total).
+    # Both are still captured below as metadata, and excluded from the sum to avoid double-counting.
     QTY_BUCKET_COLS = [
         "qty_available",
-        "qty_discrepant",
         "qty_pledged_margin",
         "qty_pledged_loan",
     ]
@@ -235,13 +233,14 @@ def parse(file, broker: str = "Zerodha") -> list[dict]:
             qty_breakdown[col] = val
             qty += val
 
-        # qty_long_term is tracked for metadata/LTCG purposes only — it is a
-        # tax-lot classification that overlaps with the buckets above, not an
-        # additional holding, so it is deliberately excluded from the sum.
-        try:
-            qty_breakdown["qty_long_term"] = float(row.get("qty_long_term", 0) or 0)
-        except Exception:
-            qty_breakdown["qty_long_term"] = 0.0
+        # qty_long_term and qty_discrepant are tracked for metadata only — both
+        # overlap with qty_available / qty_pledged_*, so they are deliberately excluded
+        # from the total holding sum.
+        for meta_col in ("qty_long_term", "qty_discrepant"):
+            try:
+                qty_breakdown[meta_col] = float(row.get(meta_col, 0) or 0)
+            except Exception:
+                qty_breakdown[meta_col] = 0.0
 
         if qty <= 0:
             continue

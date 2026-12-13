@@ -40,6 +40,7 @@ import io
 import re
 import pandas as pd
 from collections import defaultdict
+from backend.parsers.date_utils import to_iso_date
 
 
 def _sf(val, default=0.0) -> float:
@@ -100,7 +101,8 @@ def parse(file) -> dict:
     df["Debit"]   = df["Debit"].apply(_sf)
     df["Credit"]  = df["Credit"].apply(_sf)
     df["Balance"] = df["Balance"].apply(_sf)
-    df["Date"]    = pd.to_datetime(df["Date"], errors="coerce", dayfirst=False)
+    # Serial numbers handled; text dates keep the previous month-first reading
+    df["Date"]    = pd.to_datetime(df["Date"].apply(lambda v: to_iso_date(v, dayfirst=False)), errors="coerce")
     df = df.dropna(subset=["Date"])
     df["Month"]   = df["Date"].dt.to_period("M").astype(str)
 

@@ -24,7 +24,7 @@ def _map_type(raw: str) -> str:
         return "SELL"
     if "bonus" in r:
         return "BONUS"
-    if "demerger" in r or "split" in r:
+    if "demerger" in r:
         return "DEMERGER_IN"
     if "transfer" in r and "in" in r:
         return "TRANSFER_IN"

@@ -158,23 +158,23 @@ def _resolve_isin_and_canonical(company_name: str) -> tuple[str, str]:
     isin = ""
     canonical = ""
 
-    # Step 1: ScripMaster fuzzy (company name as both symbol + company args)
+    # Step 1: NSE Equity Master first (authoritative NSE name/symbol list; avoids fuzzy collisions like ABFRL -> ABCAPITAL)
     try:
-        from backend.services.scrip_master_db import is_db_populated, query_isin_fuzzy
+        from backend.services.nse_equity_master_service import resolve as nem_resolve
 
-        if is_db_populated():
-            isin = query_isin_fuzzy(name, name)
+        isin, canonical = nem_resolve(name, name)
     except Exception as e:
-        logger.info(f"[5paisaHoldings] ScripMaster fuzzy lookup skipped: {e}")
+        logger.info(f"[5paisaHoldings] NSE equity master lookup skipped: {e}")
 
-    # Step 2: NSE Equity Master fallback (authoritative NSE name/symbol list)
+    # Step 2: ScripMaster fuzzy fallback for broker-abbreviated names not matched above
     if not isin:
         try:
-            from backend.services.nse_equity_master_service import resolve as nem_resolve
+            from backend.services.scrip_master_db import is_db_populated, query_isin_fuzzy
 
-            isin, canonical = nem_resolve(name, name)
+            if is_db_populated():
+                isin = query_isin_fuzzy(name, name)
         except Exception as e:
-            logger.info(f"[5paisaHoldings] NSE equity master lookup skipped: {e}")
+            logger.info(f"[5paisaHoldings] ScripMaster fuzzy lookup skipped: {e}")
 
     if not isin:
         return "", ""
